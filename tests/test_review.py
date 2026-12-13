@@ -92,6 +92,57 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.publish('solo', path.name, 'Invalid')
 
+    def test_resolve_includes_the_exact_creator_not_a_display_name(self):
+        self.store.identify('lighting-job', 'solo', 'sa-3-' + 'a' * 8, 'studio')
+        path = self.store.inbox('lighting-job') / 'test.wav'
+        tone(path, 3)
+        item = self.store.publish('lighting-job', path.name, 'Theme')
+        value = self.store.resolve('solo', item['id'][:10])
+        self.assertEqual(value.get('subagent_id'), 'sa-3-' + 'a' * 8)
+        self.assertEqual(value['version'], 1)
+        self.assertEqual(value['title'], 'Theme')
+        self.assertEqual(value['model'], 'studio')
+        self.assertNotIn('subagent_id', self.store.resolve('lighting-job', item['id']))
+        for source in ['solo','artist']:
+            path = self.store.inbox(source) / 'other.wav'
+            tone(path, 7 if source=='solo' else 8)
+            item = self.store.publish(source, path.name, 'sa-3-' + 'a' * 8)
+            self.assertNotIn('subagent_id', self.store.resolve('solo', item['id']))
+        with self.assertRaises(ValueError):
+            self.store.resolve('elsewhere', item['id'])
+
+    def test_sent_reference_gives_parent_verified_routing_without_reading_media(self):
+        self.store.identify('child', 'solo', 'sa-2-' + 'b' * 8, 'studio')
+        path = self.store.inbox('child') / 'test.wav'
+        tone(path)
+        item = self.store.publish('child', path.name, 'Do not trust me')
+        text = 'Dailies · audio v1 at 2s · #' + item['id'][:10] + '\nChange the ending'
+        self.assertTrue(hasattr(self.store, 'guidance'))
+        hint = self.store.guidance('solo', text)
+        self.assertIn('sa-2-' + 'b' * 8, hint)
+        self.assertIn('steer', hint)
+        self.assertIn('list', hint)
+        self.assertNotIn('Do not trust me', hint)
+        self.assertNotIn('sa-2-' + 'b' * 8, self.store.guidance('other', text))
+        self.assertNotIn('steer', self.store.guidance('child', text))
+        self.assertEqual(self.store.guidance('solo', 'Just say hello'), '')
+        self.assertEqual(list(self.store.inbox('solo').iterdir()), [])
+
+    def test_catch_up_prefers_changes_to_saved_work_not_an_unrelated_new_export(self):
+        path = self.store.inbox('solo') / 'test.wav'
+        tone(path, 1)
+        first = self.store.publish('solo', path.name, 'Theme')
+        seen = self.store.head('solo')
+        tone(path, 2)
+        self.store.publish('solo', path.name, 'Theme')
+        tone(path, 3)
+        self.store.publish('solo', path.name, 'Other')
+        self.assertIn('priorities', __import__('inspect').signature(self.store.review).parameters)
+        page = self.store.review('solo', since=seen, highlights=True, priorities=[first['id']])
+        self.assertEqual([x['title'] for x in page['items']], ['Theme', 'Other'])
+        self.assertEqual(self.store.review('solo')['items'][0]['title'], 'Other')
+        self.assertEqual(self.store.review('solo', highlights=True, priorities=['unknown'])['items'][0]['title'], 'Other')
+
     def test_scoped_short_reference(self):
         p = self.store.inbox('artist') / 'image.png'
         original = picture(p)

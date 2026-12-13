@@ -16,6 +16,24 @@ test("safe, short, versioned reference with a location", () => {
   assert.ok(text.includes("#" + item.id.slice(0, 10)));
   assert.ok(!text.includes("hidden prompt") && !text.includes("resolve id"));
 });
+test("open from the native attachment menu without sending or touching the draft", async () => {
+  const contributions = [];
+  const pane = file.slice(file.lastIndexOf("export default"));
+  const mod = await import(
+    "data:text/javascript," +
+      encodeURIComponent(`
+    const ID = 'hermes-dailies';
+    const COMPOSER_AREAS = {attachments:'composer.attachments'};
+    const PALETTE_AREA = 'palette';
+    const host = {revealPane: id => id};
+    ${pane}`)
+  );
+  mod.default.register({ register: (c) => contributions.push(c) });
+  const row = contributions.find((c) => c.area === "composer.attachments");
+  assert.ok(row, "missing + menu contribution");
+  assert.match(row.data.label, /Dailies/);
+  assert.equal(row.data.run({}), "hermes-dailies:feed");
+});
 test("review views and native insertion, never auto-send", () => {
   for (const name of [
     "Catch up",

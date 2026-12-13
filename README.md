@@ -12,16 +12,20 @@ Use a disposable local Hermes profile for the preview. From an environment alrea
 hermes plugins install https://github.com/Zeus-Deus/hermes-dailies --enable
 ```
 
-In Desktop, enable **Desktop** on the Dailies plugin card for the same agent. If you installed while a backend was running, reopen the test app before starting a new chat. Use the command palette → **Open Dailies**. The first run starts empty; it doesn't import your history.
+In Desktop, enable **Desktop** on the Dailies plugin card for the same agent. If you installed while a backend was running, reopen the test app before starting a new chat. In the chat composer, use **+ → Dailies**. You can also use **Open Dailies** in the command palette. Closing the pane leaves the conversation and collection intact.
+
+**Existing conversations:** Dailies doesn't scan old transcripts or follow their links. If a chat predates the plugin, ask Hermes to re-share the specific existing files you approve, for example: “Share the finished renders in this folder in Dailies. Don’t rerender or modify the originals.” This requires access to the files and a tool-enabled turn. The archive begins with those copies, not the original creation dates or worker assignments.
+
+**Remove:** In the same profile run `hermes plugins uninstall hermes-dailies`, then restart the backend to unload existing hooks. This does not erase the separate preview archive. See Privacy and limits.
 
 Try asking:
 
 > Make a night scene. Share an early lighting pass and the finished one in Dailies under the same title. If you delegate, ask each artist to publish a preview as soon as it’s ready. Skip debug captures.
 
 - **Feed** stacks revisions. Choose a version to inspect it. New arrivals wait behind a button so they don't move the card you're reading.
-- **Catch up** shows changes since **Mark reviewed**. It keeps the latest version per stack, groups a batch of exports behind one card, and alternates contributors so one busy worker doesn't take over. Explicit milestones and captioned updates come first. The recap uses titles and counts, not generated claims. **Feed** keeps the full history. **Compare** slides between consecutive images. Opening a chat or saving a version doesn't mark it read. **Saved** keeps bookmarks on this device.
+- **Catch up** shows changes since **Mark reviewed**. It keeps the latest version per stack, groups a batch of exports behind one card, and alternates contributors so one busy worker doesn't take over. Revisions of work you saved get priority, followed by explicit milestones and captioned updates. No extra inference runs to rank them. The recap uses titles and counts, not generated claims. **Feed** keeps the full history. **Compare** slides between consecutive images. Opening a chat or saving a version doesn't mark it read. **Saved** keeps bookmarks on this device.
 - **Reel** gives each result room. **Board** lets you select several references for one draft.
-- Click an image to mark a spot, or pause audio or video at the moment you mean. **Add to chat** inserts a text reference, not a binary upload. The main agent can resolve it with `dailies_preview` using the code after `#`. A missing or ambiguous code fails closed. Dailies never sends, interrupts or starts a model turn.
+- Click an image to mark a spot, or pause audio or video at the moment you mean. **Add to chat** inserts a text reference, not a binary upload. The main agent can resolve it with `dailies_preview` using the code after `#`. When you send a reference, a short hint tells the main agent which original delegate made it, if known. For edit requests the hint recommends checking `delegate_task` list and steering the matching live worker instead of doing its work. A queued note is not a finished edit. If the delegate is gone, the parent should ask before assigning a replacement. A missing or ambiguous code fails closed. Dailies never sends, interrupts or starts a model turn.
 
 ## What gets in
 

@@ -1,4 +1,4 @@
-import { host, PALETTE_AREA, useQuery, useValue } from "@hermes/plugin-sdk";
+import { host, COMPOSER_AREAS, PALETTE_AREA, useQuery, useValue } from "@hermes/plugin-sdk";
 import { createElement as h, useEffect, useRef, useState } from "react";
 
 const ID = "hermes-dailies";
@@ -445,6 +445,7 @@ function Feed({ ctx, scope }) {
   const key = scope.key;
   const [mode, setMode] = useState("Feed");
   const [saved, setSaved] = useState(() => ctx.storage.get(key + ":saved", []));
+  const [priorities, setPriorities] = useState(saved);
   const [seen, setSeen] = useState(() => ctx.storage.get(key + ":seen", 0));
   const [filter, setFilter] = useState("All");
   const [selected, select] = useState({});
@@ -470,7 +471,7 @@ function Feed({ ctx, scope }) {
   const query = {
     through: through || 0,
     offset: page * 24,
-    ...(catching ? { since: seen, highlights: true } : {}),
+    ...(catching ? { since: seen, highlights: true, priorities: priorities.join(",") } : {}),
     ...(book ? { saved: saved.join(",") } : {}),
   };
   const result = useQuery({
@@ -482,8 +483,14 @@ function Feed({ ctx, scope }) {
   });
   const data = result.data;
   const summary = useQuery({
-    queryKey: [ID, key, "summary", seen, through],
-    queryFn: () => request(ctx, scope, "review", { since: seen, through, highlights: true }),
+    queryKey: [ID, key, "summary", seen, through, saved],
+    queryFn: () =>
+      request(ctx, scope, "review", {
+        since: seen,
+        through,
+        highlights: true,
+        priorities: saved.join(","),
+      }),
     enabled: !!through && through > seen,
     retry: false,
     staleTime: Infinity,
@@ -497,6 +504,7 @@ function Feed({ ctx, scope }) {
     jump();
     if (type === "Catch up") {
       setMode("Feed");
+      setPriorities(saved);
       freeze(head || through);
     }
   }
@@ -737,6 +745,11 @@ export default {
       title: "Dailies",
       data: { placement: "right", width: "550px" },
       render: () => h(Pane, { ctx }),
+    });
+    ctx.register({
+      id: "attach",
+      area: COMPOSER_AREAS.attachments,
+      data: { label: "Dailies", icon: "files-media", run: () => host.revealPane(ID + ":feed") },
     });
     ctx.register({
       id: "open",

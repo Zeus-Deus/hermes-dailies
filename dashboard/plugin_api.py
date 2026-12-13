@@ -34,10 +34,12 @@ def review(session: str = Query(min_length=1, max_length=1024),
            highlights: bool = False,
            saved: str | None = Query(None, max_length=6400),
            series: str = Query('', max_length=64),
-           producer: str = Query('', max_length=64)):
+           producer: str = Query('', max_length=64),
+           priorities: str = Query('', max_length=5000)):
     keys = None if saved is None else saved.split(',')
     return feed.Feed(get_hermes_home()).review(
-        session, since, through, offset, highlights, keys, series, producer)
+        session, since, through, offset, highlights, keys, series, producer,
+        priorities.split(',') if priorities else ())
 
 
 @router.get('/media')

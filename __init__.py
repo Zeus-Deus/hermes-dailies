@@ -61,9 +61,9 @@ def register(ctx):
         if session_id:
             store.identify(session_id, parent_session_id, model=model)
             if isinstance(user_message, str) and re.search(r'(?i)\bDailies\b', user_message):
-                if re.search(r'#[a-f0-9]{10}\b', user_message, re.I):
-                    return {'context': 'For Dailies references use dailies_preview action resolve '
-                            'with the code after # as id. Inspect the returned file before editing.'}
+                hint = store.guidance(session_id, user_message)
+                if hint:
+                    return {'context': hint}
                 return {'context': 'For sharing work in Dailies use dailies_preview. '
                         'Ask delegated artists to share their own meaningful checkpoints there.'}
 
