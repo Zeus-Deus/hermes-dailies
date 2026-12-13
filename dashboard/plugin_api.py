@@ -21,11 +21,31 @@ def listing(session: str = Query(min_length=1, max_length=1024), before: int = Q
     return {'items': feed.Feed(get_hermes_home()).listing(session, before)}
 
 
+@router.get('/head')
+def head(session: str = Query(min_length=1, max_length=1024)):
+    return {'head': feed.Feed(get_hermes_home()).head(session)}
+
+
+@router.get('/review')
+def review(session: str = Query(min_length=1, max_length=1024),
+           since: int = Query(0, ge=0, le=2**63-1),
+           through: int = Query(0, ge=0, le=2**63-1),
+           offset: int = Query(0, ge=0, le=2**31-1),
+           highlights: bool = False,
+           saved: str | None = Query(None, max_length=6400),
+           series: str = Query('', max_length=64),
+           producer: str = Query('', max_length=64)):
+    keys = None if saved is None else saved.split(',')
+    return feed.Feed(get_hermes_home()).review(
+        session, since, through, offset, highlights, keys, series, producer)
+
+
 @router.get('/media')
 def media(session: str = Query(min_length=1, max_length=1024),
-          key: str = Query(pattern='^[0-9a-f]{24}$')):
-    item = feed.Feed(get_hermes_home()).media(session, key)
+          key: str = Query(pattern='^[0-9a-f]{24}$'),
+          offset: int = Query(0, ge=0, le=feed.MAX_FILE)):
+    item = feed.Feed(get_hermes_home()).chunk(session, key, offset)
     if not item:
         raise HTTPException(404, 'Preview unavailable')
-    mime, raw = item
-    return {'mime': mime, 'base64': base64.b64encode(raw).decode('ascii')}
+    mime, raw, size = item
+    return {'mime': mime, 'size': size, 'base64': base64.b64encode(raw).decode('ascii')}

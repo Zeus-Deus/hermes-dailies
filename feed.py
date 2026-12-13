@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 import hashlib
+import io
+import re
 import json
 import os
 from pathlib import Path
@@ -68,6 +70,38 @@ def read_media(directory, name):
     return TYPES[suffix], raw
 
 
+def signature(mime, raw):
+    """A low-resolution RGB print; only used to collapse lookalikes in Catch up."""
+    if not mime.startswith('image/'):
+        return None
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw), formats=('JPEG', 'PNG', 'WEBP')) as im:
+            if im.width * im.height > 24000000 or getattr(im, 'is_animated', False):
+                return None
+            im.draft('RGB', (160, 160))
+            rgb = ImageOps.exif_transpose(im).convert('RGBA')
+            bg = Image.new('RGB', rgb.size, 'white')
+            bg.paste(rgb, mask=rgb.getchannel('A'))
+            return bytes([min(255, round(40 * bg.width / bg.height))]) + bg.resize((12, 12)).tobytes()
+    except ImportError:
+        return None
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError('Invalid image') from exc
+
+
+def similar(a, b):
+    if not a or not b or a[0] != b[0] or len(a) != len(b):
+        return False
+    total = 0
+    for x, y in zip(a, b):
+        diff = abs(x - y)
+        total += diff
+        if diff > 14 or total > 2 * len(a):
+            return False
+    return True
+
+
 class Feed:
     def __init__(self, home):
         self.home = Path(home).resolve()
@@ -84,6 +118,10 @@ class Feed:
                     series TEXT, version INTEGER, agent TEXT, model TEXT,
                     title TEXT, caption TEXT, mime TEXT, created INTEGER,
                     digest TEXT, data BLOB, UNIQUE(owner, series, version));
+                CREATE TABLE IF NOT EXISTS detail (
+                    id TEXT PRIMARY KEY, producer TEXT, origin TEXT, visual BLOB, batch TEXT);
+                CREATE TABLE IF NOT EXISTS imports (
+                    producer TEXT, file TEXT, stamp TEXT, PRIMARY KEY (producer, file));
                 CREATE INDEX IF NOT EXISTS by_owner ON shots(owner, seq);
                 CREATE INDEX IF NOT EXISTS by_content ON shots(owner, digest);
             ''')
@@ -104,6 +142,54 @@ class Feed:
         if folder.is_symlink():
             raise ValueError('Invalid inbox')
         return folder
+
+    def drop(self, sid):
+        path = self.root / ('ready-' + fingerprint(sid))
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise ValueError('Unsafe export directory')
+        return path
+
+    def collect(self, sid):
+        # Only scan a producer's explicit export folder. Leave input files alone.
+        producer = fingerprint(sid)
+        folder = self.root / ('ready-' + producer)
+        if not folder.exists():
+            return 0
+        folder = self.drop(sid)
+        pending = []
+        with self.db() as db, os.scandir(folder) as entries:
+            known = dict(db.execute('SELECT file,stamp FROM imports WHERE producer=?', (producer,)))
+            for entry in entries:
+                if Path(entry.name).suffix.lower() not in TYPES:
+                    continue
+                meta = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                    continue
+                stamp = f'{meta.st_ctime_ns}:{meta.st_size}'
+                key = fingerprint(entry.name)
+                if known.get(key) != stamp:
+                    pending.append((meta.st_mtime_ns, entry.name, key, stamp))
+        batch = secrets.token_hex(8)
+        count = size = 0
+        for _, name, key, stamp in sorted(pending):
+            if count >= 16 or size >= MAX_FILE:
+                break
+            try:
+                mime, raw = read_media(folder, name)
+            except (ValueError, OSError):
+                continue
+            size += len(raw)
+            stem = re.sub(r'(?i)[_. -]v[0-9]+$', '', Path(name).stem).replace('_', ' ')
+            try:
+                self._record(sid, stem or 'Preview', '', mime, raw, 'export', batch,
+                             imported=(producer, key, stamp))
+            except ValueError as exc:
+                if str(exc) != 'Invalid image':
+                    raise
+                continue
+            count += 1
+        return count
 
     def identify(self, sid, parent='', agent='', model=''):
         key = fingerprint(sid)
@@ -137,15 +223,22 @@ class Feed:
     def publish(self, sid, name, title, caption=''):
         return self._record(sid, title, caption, *read_media(self.inbox(sid), name))
 
-    def _record(self, sid, title, caption, mime, raw):
+    def _record(self, sid, title, caption, mime, raw, origin='shared', batch='', imported=None):
         title = clean(title, 80)
         if not title:
             raise ValueError('Give this preview a short title')
         digest = hashlib.sha256(raw).hexdigest()
+        visual = signature(mime, raw)
         series = fingerprint(json.dumps([fingerprint(sid), title.casefold(), mime.split('/')[0]]))
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             owner, agent, model = self._identity(db, sid)
+            if imported:
+                prior = db.execute('SELECT stamp FROM imports WHERE producer=? AND file=?',
+                                   imported[:2]).fetchone()
+                if prior and int(prior[0].split(':')[0]) >= int(imported[2].split(':')[0]):
+                    return None
+                db.execute('INSERT OR REPLACE INTO imports VALUES(?,?,?)', imported)
             last = db.execute('SELECT version,digest,id FROM shots WHERE owner=? AND series=? '
                               'ORDER BY version DESC LIMIT 1', (owner, series)).fetchone()
             if last and last['digest'] == digest:
@@ -165,6 +258,8 @@ class Feed:
             db.execute('INSERT INTO shots VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)', (
                 key, owner, series, version, agent, model, title, clean(caption, 240), mime,
                 int(time.time()), digest, raw))
+            db.execute('INSERT INTO detail VALUES(?,?,?,?,?)',
+                       (key, fingerprint(sid), origin, visual, clean(batch, 64)))
             return {'id': key, 'version': version}
 
     def listing(self, sid, before=0):
@@ -180,11 +275,92 @@ class Feed:
                              (fingerprint(sid), key)).fetchone()
             return tuple(row) if row else None
 
+    def head(self, sid):
+        with self.db() as db:
+            return db.execute('SELECT coalesce(max(seq),0) FROM shots WHERE owner=?',
+                              (fingerprint(sid),)).fetchone()[0]
+
+    def review(self, sid, since=0, through=0, offset=0, highlights=False, saved=None,
+               series='', producer=''):
+        """Freeze a window before grouping. Media bytes never enter the metadata query."""
+        owner = fingerprint(sid)
+        head = through or self.head(sid)
+        selected = set(saved) if saved is not None else None
+        groups, prints, actors = {}, {}, set()
+        seen_series = set()
+        revisions = hidden = 0
+        with self.db() as db:
+            rows = db.execute('''
+                SELECT seq, s.id, series, version, agent, model, title, caption, mime,
+                       created, producer, origin, visual, batch
+                FROM shots s LEFT JOIN detail d ON d.id=s.id
+                WHERE owner=? AND seq>? AND seq<=? ORDER BY seq DESC
+            ''', (owner, since, head))
+            for row in rows:
+                if selected is not None and row['id'] not in selected:
+                    continue
+                if series and series != row['series'] or producer and producer != row['producer']:
+                    continue
+                revisions += 1
+                actors.add(row['producer'] or row['agent'])
+                group = row['id'] if series or selected is not None else row['series']
+                if group in seen_series:
+                    continue
+                seen_series.add(group)
+                item = dict(row)
+                visual = item.pop('visual')
+                if highlights and visual and item['origin'] != 'shared':
+                    recent = prints.setdefault(item['producer'], [])
+                    if any(similar(visual, prior) for prior in recent):
+                        hidden += 1
+                        continue
+                    recent.insert(0, visual)
+                    del recent[12:]
+                groups[group] = item
+        cards = list(groups.values())
+        if highlights:
+            # Keep each export contact sheet together. Pin editorial choices ahead of
+            # automatic output, then round-robin producers so one burst can't dominate.
+            batches = {}
+            for item in cards:
+                group = item['batch'] or item['id']
+                if group in batches:
+                    batches[group].setdefault('related', []).append(item)
+                else:
+                    batches[group] = item
+            cards = list(batches.values())
+            by_actor = {}
+            for item in cards:
+                bucket = by_actor.setdefault(item['producer'] or item['agent'], [])
+                bucket.append(item)
+            for bucket in by_actor.values():
+                bucket.sort(key=lambda i: (i['origin'] != 'shared', not i['caption'], -i['seq']))
+            order = {item['id']: index for bucket in by_actor.values()
+                     for index, item in enumerate(bucket)}
+            cards.sort(key=lambda i: (order[i['id']], i['origin'] != 'shared', -i['seq']))
+        return {'head': head, 'total': len(cards), 'revisions': revisions,
+                'creators': len(actors), 'similar': hidden, 'items': cards[offset:offset+24]}
+
+    def chunk(self, sid, key, offset, size=384 * 1024):
+        if offset < 0 or offset > MAX_FILE or not 1 <= size <= 384 * 1024:
+            raise ValueError('Invalid range')
+        with self.db() as db:
+            row = db.execute('SELECT mime,substr(data,?,?),length(data) FROM shots WHERE owner=? AND id=?',
+                             (offset+1, size, fingerprint(sid), key)).fetchone()
+            return tuple(row) if row else None
+
     def resolve(self, sid, key):
-        item = self.media(sid, key)
-        if not item:
-            raise ValueError('No matching preview in this chat')
-        mime, raw = item
+        if not isinstance(key, str) or not re.fullmatch(r'[a-f0-9]{10}(?:[a-f0-9]{14})?', key):
+            raise ValueError('Invalid reference')
+        with self.db() as db:
+            owner, _, _ = self._identity(db, sid)
+            rows = db.execute('''SELECT s.id FROM shots s LEFT JOIN detail d ON s.id=d.id
+                WHERE owner=? AND substr(s.id,1,?)=? AND (owner=? OR producer=?) LIMIT 2''',
+                (owner, len(key), key, fingerprint(sid), fingerprint(sid))).fetchall()
+            if len(rows) != 1:
+                raise ValueError('No unique preview in this chat')
+            mime, raw = db.execute('SELECT mime,data FROM shots WHERE owner=? AND id=?',
+                                   (owner, rows[0][0])).fetchone()
         suffix = next(k for k, v in TYPES.items() if v == mime)
         path = self.inbox(sid) / (secrets.token_hex(12) + suffix)
         with path.open('xb') as f:
@@ -192,10 +368,13 @@ class Feed:
         return {'path': str(path), 'mime': mime}
 
     def observe(self, tool, result, sid):
-        # Do not parse transcripts, arbitrary MEDIA lines, tool arguments or URLs.
-        spec = {'image_generate': ('cache/generated/images', 'image', 'Image'),
-                'text_to_speech': ('cache/audio', 'file_path', 'Voice')}.get(tool)
-        if not spec or not sid:
+        if not sid:
+            return
+        self.collect(sid)
+        spec = {'image_generate': ('cache/generated/images', 'image', 'image'),
+                'video_generate': ('cache/generated/videos', 'video', 'video'),
+                'text_to_speech': ('cache/audio', 'file_path', 'audio')}.get(tool)
+        if not spec:
             return
         if isinstance(result, str):
             if len(result) > 32768:
@@ -206,17 +385,23 @@ class Feed:
                 return
         if not isinstance(result, dict) or result.get('success') is not True:
             return
-        folder, field, label = spec
-        value = result.get(field)
-        if not isinstance(value, str) or not value:
-            return
-        path = Path(value)
+        folder, field, kind = spec
+        values = result.get('file_paths') if kind == 'audio' else None
+        if not isinstance(values, list) or not values:
+            values = [result.get(field)]
         allowed = self.home / folder
-        if path.parent != allowed or allowed.resolve() != allowed:
-            return
-        mime, raw = read_media(allowed, path.name)
-        if mime.split('/')[0] != ('image' if label == 'Image' else 'audio'):
-            return
-        # An automatic generation has no reliable logical title. Never combine unrelated renders.
-        title = label + ' · ' + hashlib.sha256(raw).hexdigest()[:8]
-        return self._record(sid, title, '', mime, raw)
+        batch = secrets.token_hex(8)
+        for value in values[:16]:
+            if not isinstance(value, str) or not value:
+                continue
+            path = Path(value)
+            if path.parent != allowed or allowed.resolve() != allowed:
+                continue
+            try:
+                mime, raw = read_media(allowed, path.name)
+            except (ValueError, OSError):
+                continue
+            if mime.split('/')[0] != kind:
+                continue
+            title = kind.title() + ' · ' + hashlib.sha256(raw).hexdigest()[:8]
+            self._record(sid, title, '', mime, raw, 'automatic', batch)

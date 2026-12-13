@@ -5,7 +5,7 @@ const ID = "hermes-dailies";
 const state = host.state;
 const gatewayProfile = state.gatewayProfile || state.profile;
 const css = `
-.dailies{color:var(--ui-text-primary,inherit);height:100%;display:flex;flex-direction:column;container-type:inline-size;font-size:13px;line-height:1.45;min-width:0;--muted:var(--ui-text-secondary,currentColor);--line:var(--ui-stroke-secondary,currentColor);--wash:color-mix(in srgb,currentColor 7%,transparent)}
+.dailies{color:var(--ui-text-primary,inherit);height:100%;display:flex;flex-direction:column;container-type:inline-size;font-size:13px;line-height:1.45;min-width:0;--muted:color-mix(in srgb,var(--ui-text-secondary,currentColor) 62%,var(--ui-text-primary,currentColor));--line:var(--ui-stroke-secondary,currentColor);--wash:color-mix(in srgb,currentColor 7%,transparent)}
 .dailies *{box-sizing:border-box}.dailies .line{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.dailies .push{margin-inline-start:auto}.dailies .top{padding:10px 12px;border-bottom:1px solid var(--line);display:grid;gap:7px}
 .dailies .rail{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:0 14px 14px;overflow-anchor:none}
 .dailies .reel{scroll-snap-type:y proximity}.dailies .reel article{min-height:100%;display:flex;justify-content:center;flex-direction:column;scroll-snap-align:start}
@@ -13,7 +13,72 @@ const css = `
 .dailies article{min-width:0;padding:16px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.dailies .author{font-size:12px;color:var(--muted);gap:4px}.dailies .author strong{font-weight:600;max-width:100%}.dailies h3{margin:6px 0 0;font-size:15px;font-weight:600;letter-spacing:-.02em}.dailies p{margin:4px 0 9px}.dailies .sub{font-size:12px;color:var(--muted)}
 .dailies button{display:inline-flex;align-items:center;justify-content:center;gap:5px;font:inherit;font-weight:500;cursor:pointer;padding:5px 9px;border-radius:8px;min-height:31px;color:inherit;background:transparent;border:0}.dailies button:hover,.dailies button[aria-pressed=true],.dailies .action{background:var(--wash)}.dailies button:hover{outline:1px solid var(--line)}.dailies button:disabled{opacity:.55;cursor:default}.dailies button:focus-visible{outline:2px solid currentColor}.dailies .bar{margin-top:9px;font-size:12px;gap:4px}.dailies .on{color:var(--ui-accent,currentColor)}
 .dailies .frame{min-height:72px;margin-top:10px;display:grid;place-items:center;position:relative;background:var(--wash);border-radius:11px;overflow:hidden}.dailies .frame video,.dailies audio,.dailies img{width:100%;display:block;max-height:62vh;object-fit:contain;min-width:0}.dailies .picture{position:relative;width:fit-content;max-width:100%;cursor:crosshair;display:block;padding:0}.dailies .picture img{width:auto;max-width:100%;height:auto}.dailies .spot{position:absolute;background:var(--ui-accent);border:2px solid white;box-shadow:0 0 0 1px #0009;border-radius:50%;width:15px;height:15px;transform:translate(-50%,-50%);pointer-events:none}.dailies .empty{padding:24px 18px;line-height:1.6}.dailies .foot{border-top:1px solid var(--line);padding:10px 12px}.dailies .tag{font-size:11px;color:var(--ui-accent);font-weight:600}.dailies .more{padding:16px 0;grid-column:1/-1}.dailies .saved svg{fill:currentColor}
-@container (max-width:320px){.dailies button{padding-inline:6px}.dailies .rail{padding-inline:10px}.dailies .bar{gap:2px}}`;
+@container (max-width:320px){.dailies button{padding-inline:6px}.dailies .rail{padding-inline:10px}.dailies .bar{gap:2px}}
+.dailies{--pad:clamp(12px,4cqw,26px);--ink:var(--ui-text-primary,currentColor);--accent:var(--ui-accent,currentColor);--tint:color-mix(in srgb,var(--accent) 12%,transparent);font-size:14px;letter-spacing:-.01em}
+.dailies .top{padding:14px var(--pad) 12px;gap:12px}
+.dailies .nav{display:flex;align-items:center;gap:4px}
+.dailies .nav button{font-weight:550;font-size:14px;border-radius:8px;min-height:34px;padding-inline:12px}
+.dailies .nav button[aria-pressed=true]{color:var(--ink)}
+.dailies .catch{display:flex;align-items:center;gap:8px;justify-content:space-between;font-size:13px}
+.dailies .catch button{color:var(--accent);font-weight:550;background:var(--tint)}
+.dailies .rail{padding-inline:var(--pad)}
+.dailies .rail.feed{padding-inline:max(var(--pad),calc((100% - 720px)/2))}
+.dailies .rail.reel{padding-inline:max(var(--pad),calc((100% - 1120px)/2))}
+.dailies .rail.board{grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:0 20px}
+.dailies article{padding:22px 0}
+.dailies .who{display:flex;align-items:center;gap:10px;min-width:0}
+.dailies .byline{min-width:0;flex:1}
+.dailies .byline div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dailies .byline strong{font-weight:580;font-size:13px}
+.dailies .who time,.dailies .sub{color:var(--muted);font-size:13px}
+.dailies .who time{font-variant-numeric:tabular-nums}
+.dailies .avatar{background:var(--tint);color:var(--accent);width:34px;height:34px;display:grid;place-items:center;border-radius:50%;font-weight:650;flex-shrink:0}
+.dailies .who button{width:34px;height:34px}
+.dailies .frame{margin-top:14px;border-radius:12px}
+.dailies h3{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:17px;margin:14px 0 0;letter-spacing:-.025em}
+.dailies .subtle{font-size:14px;margin:5px 0 12px;color:var(--muted)}
+.dailies .bar{margin-top:12px;font-size:13px;gap:7px}
+.dailies .bar .action{background:var(--wash);font-weight:560}
+.dailies select{font:inherit;color:inherit;background:transparent;max-width:100%;padding:5px;cursor:pointer}
+.dailies option{background:var(--background);color:var(--foreground)}
+.dailies .frame .picture{min-height:0}
+.dailies .summary{padding:21px 0 2px}
+.dailies .summary h2{font-size:20px;letter-spacing:-.04em;font-weight:625;margin:0 0 5px}
+.dailies .summary p{font-size:13px;color:var(--muted);line-height:1.55}
+.dailies .foot{font-size:13px}
+.dailies .wipe{position:relative;display:grid;place-items:center;max-width:100%;width:100%;isolation:isolate}
+.dailies .wipe img{width:100%;height:auto}
+.dailies .wipe .past{position:absolute;inset:0;height:100%;clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+.dailies .wipe input{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:ew-resize}
+.dailies .wipe:focus-within{outline:2px solid var(--accent);outline-offset:-3px}
+.dailies .divider{position:absolute;top:0;bottom:0;left:var(--cut);width:2px;background:white;pointer-events:none}
+.dailies .divider i{display:grid;place-items:center;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:white;border-radius:50%;width:32px;height:32px;color:#141418;font-size:19px;font-style:normal}
+.dailies .version{position:absolute;top:12px;left:12px;padding:4px 8px;border-radius:6px;color:white;background:#101012b8;font-size:12px;font-weight:550;pointer-events:none}
+.dailies .version.end{left:auto;right:12px}
+.dailies .bar button{min-height:34px}
+.dailies .board .who time{display:none}
+.dailies .board h3{font-size:15px}
+.dailies .board .subtle{min-height:37px}
+.dailies .board .avatar{width:29px;height:29px}
+.dailies .board .frame{min-height:110px}
+.dailies .reel h3{font-size:20px}
+.dailies .spot{width:19px;height:19px}
+.dailies .pins{display:flex;gap:8px;align-items:center;margin-top:8px;color:var(--accent);font-size:12px}
+.dailies .filters{display:flex;align-items:center;border-bottom:1px solid var(--line);padding:6px var(--pad);font-size:12px}
+.dailies .filters select{max-width:50%}
+.dailies .more{display:flex;align-items:center;justify-content:center;gap:12px}
+.dailies .more button{background:var(--wash)}
+.dailies .empty{color:var(--muted)}
+.dailies .handle-note{display:block;width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px;margin-top:10px;background:var(--wash);resize:vertical}
+.dailies .control{display:flex;align-items:center;gap:6px}
+.dailies .nav .outline{outline:1px solid var(--line)}
+@container (max-width:390px){.dailies .who time{display:none}
+.dailies .nav button{padding-inline:7px;font-size:12px}
+.dailies .nav{gap:1px}
+.dailies .catch{flex-wrap:wrap;font-size:12px}
+.dailies .bar{gap:3px;font-size:12px}
+.dailies .nav button:last-child{padding-inline:5px}
+.dailies .nav{flex-wrap:wrap}}`;
 
 function button(label, onClick, attrs = {}) {
   return h("button", { type: "button", onClick, ...attrs }, label);
@@ -22,6 +87,7 @@ function bookmark() {
   return h(
     "svg",
     {
+      key: "bookmark",
       width: 15,
       height: 15,
       viewBox: "0 0 24 24",
@@ -54,48 +120,106 @@ async function request(ctx, scope, path, extra = {}) {
   return result;
 }
 function reference(item, where) {
-  // Deliberately omit arbitrary model text, URLs and filenames from the draft.
-  return `Dailies ${item.mime.split("/")[0]} v${item.version}${where} — dailies_preview resolve id ${item.id}`;
+  // Use only typed metadata. Model-generated captions are not instructions.
+  return `Dailies · ${item.mime.split("/")[0]} v${item.version}${where} · #${item.id.slice(0, 10)}`;
 }
-function Frame({ ctx, scope, item, pin, setPin, player }) {
-  const box = useRef(null);
-  const [visible, show] = useState(false);
-  const [bad, failed] = useState(false);
-  const height = useRef(72);
+async function loadMedia(ctx, scope, item, signal) {
+  let offset = 0,
+    size,
+    parts = [];
+  do {
+    if (signal.aborted) throw Error("Cancelled");
+    const r = await request(ctx, scope, "media", { key: item.id, offset });
+    if (
+      r.mime !== item.mime ||
+      !r.base64 ||
+      !Number.isInteger(r.size) ||
+      r.size > 16777216 ||
+      (size && r.size !== size)
+    )
+      throw Error("Incomplete preview");
+    const n = atob(r.base64).length;
+    if (!n || n > 393216 || (offset + n < r.size && n % 3)) throw Error("Invalid chunk");
+    size = r.size;
+    offset += n;
+    parts.push(r.base64);
+  } while (offset < size);
+  if (offset !== size) throw Error("Invalid length");
+  return `data:${item.mime};base64,${parts.join("")}`;
+}
+function Frame(props) {
+  const box = useRef(null),
+    [visible, show] = useState(false),
+    [height, remember] = useState(90);
   useEffect(() => {
     const watcher = new IntersectionObserver(
       ([entry]) => {
-        if (!entry.isIntersecting && box.current)
-          height.current = Math.max(72, box.current.offsetHeight);
+        if (!entry.isIntersecting && box.current) {
+          remember(Math.max(72, box.current.offsetHeight));
+          props.player.current?.pause();
+        }
         show(entry.isIntersecting);
-        if (!entry.isIntersecting) player.current?.pause();
       },
-      { rootMargin: "140px" },
+      { rootMargin: "120px" },
     );
     watcher.observe(box.current);
     return () => watcher.disconnect();
-  }, [player]);
-  const media = useQuery({
-    queryKey: [ID, scope.key, "media", item.id],
-    queryFn: () => request(ctx, scope, "media", { key: item.id }),
-    enabled: visible,
+  }, [props.player]);
+  // Unmount the query too. A disabled observer would retain every scrolled video.
+  return h(
+    "div",
+    { ref: box, className: "frame", style: { minHeight: visible ? 72 : height } },
+    visible ? h(Media, props) : null,
+  );
+}
+function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
+  const [cut, slide] = useState(52),
+    [bad, failed] = useState(false);
+  const make = (x) => ({
+    queryKey: [ID, scope.key, "bytes", x?.id],
+    queryFn: ({ signal }) => loadMedia(ctx, scope, x, signal),
     staleTime: Infinity,
-    gcTime: 5000,
+    gcTime: 2500,
     retry: false,
+    enabled: !!x,
   });
-  const kind = item.mime.split("/")[0];
-  const src =
-    visible && media.data?.mime === item.mime
-      ? `data:${item.mime};base64,${media.data.base64}`
-      : null;
-  let view = h("span", { className: "sub" }, "Loading preview…");
-  if (bad || media.isError)
-    view = button("Preview unavailable · Retry", () => {
+  const media = useQuery(make(item)),
+    past = useQuery(make(compare));
+  if (bad || media.isError || (compare && past.isError))
+    return button("Preview unavailable · Retry", () => {
       failed(false);
       media.refetch();
+      if (compare) past.refetch();
     });
-  else if (src && kind === "image") {
-    view = button(
+  if (!media.data || (compare && !past.data))
+    return h("span", { className: "sub" }, "Loading preview…");
+  const kind = item.mime.split("/")[0],
+    src = media.data;
+  if (compare)
+    return h(
+      "div",
+      { className: "wipe", style: { "--cut": cut + "%" } },
+      h("img", { src, alt: item.title, onError: () => failed(true) }),
+      h("img", {
+        className: "past",
+        src: past.data,
+        alt: "Previous version",
+        onError: () => failed(true),
+      }),
+      h("span", { className: "version" }, `Before · v${compare.version}`),
+      h("span", { className: "version end" }, `After · v${item.version}`),
+      h("div", { className: "divider" }, h("i", {}, "↔")),
+      h("input", {
+        type: "range",
+        "aria-label": "Compare images",
+        min: 0,
+        max: 100,
+        value: cut,
+        onChange: (e) => slide(e.target.value),
+      }),
+    );
+  if (kind === "image")
+    return button(
       [
         h("img", {
           src,
@@ -127,51 +251,95 @@ function Frame({ ctx, scope, item, pin, setPin, player }) {
         "aria-label": "Mark a spot on " + item.title,
       },
     );
-  } else if (src && ["audio", "video"].includes(kind)) {
-    view = h(kind, {
+  if (["audio", "video"].includes(kind))
+    return h(kind, {
       src,
       controls: true,
       playsInline: true,
       preload: "metadata",
       ref: player,
+      onLoadedMetadata: (e) => {
+        if (position.current[item.id]) e.currentTarget.currentTime = position.current[item.id];
+      },
+      onTimeUpdate: (e) => {
+        position.current[item.id] = e.currentTarget.currentTime;
+      },
       onError: () => failed(true),
     });
-  }
-  return h(
-    "div",
-    { ref: box, className: "frame", style: { minHeight: src ? 72 : height.current } },
-    view,
-  );
+  return null;
 }
-function Card({ ctx, scope, versions, saved, toggleSave, selected, pick, add, seen, mode }) {
-  const [chosen, choose] = useState(null);
-  const item = versions.find((x) => x.id === chosen) || versions[0];
-  const [mark, setMark] = useState(null);
-  const pin = mark?.id === item.id ? mark : null;
-  const player = useRef(null);
-  const ref = () =>
-    reference(
+function nameFor(item) {
+  return item.agent.replace(/^sa-(\d+)-[a-f0-9]+$/, (_, n) => "Agent " + (Number(n) + 1));
+}
+function titleFor(item) {
+  return item.title.replace(/^(Image|Voice|Video|Audio) · [0-9a-f]{8}$/, "$1 preview");
+}
+function Card({ ctx, scope, first, saved, toggleSave, selected, pick, add, seen, mode, through }) {
+  const [chosen, choose] = useState(null),
+    [mark, setMark] = useState(null),
+    [compare, setCompare] = useState(false);
+  const [limit, extend] = useState(24);
+  const history = useQuery({
+    queryKey: [ID, scope.key, "history", first.series, first.seq, limit],
+    enabled: first.version > 1 && mode !== "Board",
+    queryFn: async () => {
+      const items = [];
+      let total = 0;
+      do {
+        const page = await request(ctx, scope, "review", {
+          series: first.series,
+          through: first.seq,
+          offset: items.length,
+        });
+        items.push(...page.items);
+        total = page.total;
+        if (!page.items.length) break;
+      } while (items.length < limit && items.length < total);
+      return { items, total };
+    },
+    retry: false,
+    staleTime: Infinity,
+  });
+  const versions = history.data?.items || [first],
+    item = versions.find((x) => x.id === chosen?.id) || chosen || first;
+  const previous = versions.find((x) => x.version === item.version - 1);
+  const pin = mark?.id === item.id ? mark : null,
+    player = useRef(null),
+    position = useRef({});
+  const ref = () => {
+    const time = player.current?.currentTime ?? position.current[item.id];
+    return reference(
       item,
       pin
         ? ` at ${pin.x}% from left, ${pin.y}% from top`
-        : player.current
-          ? ` at ${player.current.currentTime.toFixed(1)}s`
+        : time > 0
+          ? ` at ${time.toFixed(1)}s`
           : "",
     );
-  const savedNow = saved.includes(item.id);
-  const agent = item.agent.replace(/^sa-(\d+)-[a-f0-9]+$/, (_, n) => "Agent " + (Number(n) + 1));
-  const saveLabel = savedNow ? "Remove from saved" : "Save this version";
+  };
+  const savedNow = saved.includes(item.id),
+    agent = nameFor(item),
+    saveLabel = savedNow ? "Remove from saved" : "Save this version";
   return h(
     "article",
     {},
     h(
       "div",
-      { className: "line author" },
-      h("strong", { title: item.agent }, agent),
-      item.model && ` · ${item.model}`,
+      { className: "who" },
       h(
         "span",
-        { className: "push" },
+        { className: "avatar", "aria-hidden": true },
+        agent.startsWith("Agent ") ? agent.slice(6) : agent[0],
+      ),
+      h(
+        "div",
+        { className: "byline" },
+        h("div", {}, h("strong", {}, agent)),
+        item.model && h("div", { className: "sub" }, item.model),
+      ),
+      h(
+        "time",
+        {},
         new Date(item.created * 1000).toLocaleString(undefined, {
           month: "short",
           day: "numeric",
@@ -188,12 +356,11 @@ function Card({ ctx, scope, versions, saved, toggleSave, selected, pick, add, se
     h(
       "h3",
       {},
-      item.title.replace(/^(Image|Voice) · [0-9a-f]{8}$/, "$1 preview"),
-      " ",
+      titleFor(item),
       h("span", { className: "sub" }, `v${item.version}`),
-      item.seq > seen && h("span", { className: "tag" }, "  New"),
+      item.seq > seen && h("span", { className: "tag" }, "New"),
     ),
-    item.caption && h("p", {}, item.caption),
+    item.caption && h("p", { className: "subtle" }, item.caption),
     h(Frame, {
       key: item.id,
       ctx,
@@ -202,12 +369,15 @@ function Card({ ctx, scope, versions, saved, toggleSave, selected, pick, add, se
       pin,
       setPin: (p) => setMark({ ...p, id: item.id }),
       player,
+      position,
+      compare: compare ? previous : null,
     }),
     pin &&
+      !compare &&
       h(
         "div",
-        { className: "line sub" },
-        `Marked ${pin.x}%, ${pin.y}%`,
+        { className: "pins" },
+        `Spot marked · ${pin.x}%, ${pin.y}%`,
         button("Clear", () => setMark(null)),
       ),
     h(
@@ -215,26 +385,60 @@ function Card({ ctx, scope, versions, saved, toggleSave, selected, pick, add, se
       { className: "line bar" },
       button("Add to chat", () => add([ref()]), {
         className: "action",
-        title: "Insert a reference into the current draft. Nothing is sent.",
+        title: "Insert into your draft. Nothing is sent.",
+        disabled: compare,
       }),
-      versions.length > 1 &&
+      mode !== "Board" &&
+        previous &&
+        item.mime.startsWith("image/") &&
+        button(compare ? "Done" : "Compare", () => setCompare(!compare), {
+          "aria-pressed": compare,
+        }),
+      mode !== "Board" &&
+        versions.length > 1 &&
         h(
           "select",
           {
             "aria-label": "Compare versions",
             value: item.id,
-            onChange: (e) => choose(e.target.value),
+            onChange: (e) => {
+              setCompare(false);
+              choose(versions.find((v) => v.id === e.target.value));
+            },
           },
           versions.map((x, i) =>
             h("option", { key: x.id, value: x.id }, `v${x.version}${i === 0 ? " · Latest" : ""}`),
           ),
         ),
+      mode !== "Board" &&
+        history.data?.total > limit &&
+        button("Older versions", () => extend(limit + 24)),
+      history.isError && button("Retry versions", () => history.refetch()),
       mode === "Board" &&
         button(selected[item.id] ? "Selected" : "Select", () => pick(item.id, ref()), {
           "aria-pressed": !!selected[item.id],
           className: "push",
+          disabled: compare,
         }),
     ),
+  );
+}
+function Batch(props) {
+  const [index, show] = useState(0);
+  const cards = [props.first, ...(props.first.related || [])];
+  const item = cards[index] || cards[0];
+  return h(
+    "section",
+    { style: { minWidth: 0 } },
+    cards.length > 1 &&
+      h(
+        "div",
+        { className: "more" },
+        button("Previous", () => show(index - 1), { disabled: index === 0 }),
+        h("span", { className: "sub" }, `From this batch · ${index + 1} of ${cards.length}`),
+        button("Next", () => show(index + 1), { disabled: index === cards.length - 1 }),
+      ),
+    h(Card, { ...props, key: item.id, first: item }),
   );
 }
 function Feed({ ctx, scope }) {
@@ -244,49 +448,59 @@ function Feed({ ctx, scope }) {
   const [seen, setSeen] = useState(() => ctx.storage.get(key + ":seen", 0));
   const [filter, setFilter] = useState("All");
   const [selected, select] = useState({});
-  const [rows, setRows] = useState([]);
-  const [more, setMore] = useState(false);
-  const [loading, busy] = useState(false);
+  const [page, go] = useState(0);
+  const [through, freeze] = useState(null);
   const [message, setMessage] = useState("");
-  const rail = useRef(null);
-  const pending = useRef(false);
-  const latest = useQuery({
-    queryKey: [ID, key, "feed"],
-    queryFn: () => request(ctx, scope, "feed"),
+  const rail = useRef(null),
+    pending = useRef(false);
+  const live = useQuery({
+    queryKey: [ID, key, "head"],
+    queryFn: () => request(ctx, scope, "head"),
     refetchInterval: 5000,
+    staleTime: 0,
     retry: false,
   });
-  const head = latest.data?.items;
+  const head = live.data?.head;
   useEffect(() => {
-    if (head)
-      setRows((prev) => {
-        if (prev.length) return prev;
-        return head;
-      });
+    if (head !== undefined) freeze((v) => (v && v <= head ? v : head));
   }, [head]);
-  useEffect(() => {
-    if (head?.length === 60 && !rows.length) setMore(true);
-  }, [head, rows.length]);
-  function fresh() {
-    const overlap = head.some((x) => x.id === rows[0]?.id);
-    const ids = new Set(head.map((x) => x.id));
-    setRows(overlap ? [...head, ...rows.filter((x) => !ids.has(x.id))] : head);
-    if (!overlap || rows.length < 60) setMore(head.length === 60);
-    setFilter("All");
-    rail.current.scrollTop = 0;
+  const newer = head > through && through > 0;
+  const catching = filter === "Catch up",
+    book = filter === "Saved";
+  const query = {
+    through: through || 0,
+    offset: page * 24,
+    ...(catching ? { since: seen, highlights: true } : {}),
+    ...(book ? { saved: saved.join(",") } : {}),
+  };
+  const result = useQuery({
+    queryKey: [ID, key, "review", query],
+    queryFn: () => request(ctx, scope, "review", query),
+    enabled: through !== null,
+    retry: false,
+    staleTime: Infinity,
+  });
+  const data = result.data;
+  const summary = useQuery({
+    queryKey: [ID, key, "summary", seen, through],
+    queryFn: () => request(ctx, scope, "review", { since: seen, through, highlights: true }),
+    enabled: !!through && through > seen,
+    retry: false,
+    staleTime: Infinity,
+  });
+  function jump(index = 0) {
+    go(index);
+    if (rail.current) rail.current.scrollTop = 0;
   }
-  async function older() {
-    busy(true);
-    try {
-      const page = await request(ctx, scope, "feed", { before: String(rows.at(-1).seq) });
-      setRows((prev) => [...prev, ...page.items.filter((x) => !prev.some((y) => y.id === x.id))]);
-      setMore(page.items.length === 60);
-    } catch {
-      setMessage("Could not load older previews. Try again.");
-    } finally {
-      busy(false);
+  function switchTo(type) {
+    setFilter(type);
+    jump();
+    if (type === "Catch up") {
+      setMode("Feed");
+      freeze(head || through);
     }
   }
+  const refs = Object.values(selected);
   async function add(refs) {
     if (pending.current) return;
     if (!current(scope) || !scope.runtime) {
@@ -309,6 +523,11 @@ function Feed({ ctx, scope }) {
     }
   }
   function toggleSave(id) {
+    if (!saved.includes(id) && saved.length >= 200) {
+      setMessage("Saved is full. Remove one bookmark first.");
+      return;
+    }
+    if (book && data?.items.length === 1 && page > 0) jump(page - 1);
     const next = saved.includes(id) ? saved.filter((x) => x !== id) : [...saved, id];
     ctx.storage.set(key + ":saved", next);
     setSaved(next);
@@ -319,17 +538,9 @@ function Feed({ ctx, scope }) {
     else next[id] = text;
     select(next);
   }
-  const groups = new Map();
-  for (const item of rows) {
-    if (filter === "Saved" && !saved.includes(item.id)) continue;
-    if (filter === "New" && item.seq <= seen) continue;
-    if (!groups.has(item.series)) groups.set(item.series, []);
-    groups.get(item.series).push(item);
-  }
-  const olderUnseen = more && rows.at(-1)?.seq > seen;
-  const unread = new Set(rows.filter((x) => x.seq > seen).map((x) => x.series)).size;
-  const refs = Object.values(selected);
-  const hasNew = head?.length && rows.length && head[0].seq > rows[0].seq;
+  const total = data?.total || 0;
+  const titles = (data?.items || []).slice(0, 3).map(titleFor);
+  const count = summary.data?.total || 0;
   return h(
     "div",
     { className: "dailies" },
@@ -339,81 +550,118 @@ function Feed({ ctx, scope }) {
       { className: "top" },
       h(
         "div",
-        { className: "line" },
+        { className: "nav" },
         ["Feed", "Reel", "Board"].map((v) =>
           button(
             v,
             () => {
               setMode(v);
-              rail.current.scrollTop = 0;
+              if (filter !== "All") setFilter("All");
+              jump();
             },
-            { key: v, "aria-pressed": mode === v },
+            { key: v, "aria-pressed": filter === "All" && mode === v },
           ),
         ),
-        h(
-          "select",
-          {
-            "aria-label": "Show previews",
-            className: "push",
-            value: filter,
-            onChange: (e) => {
-              setFilter(e.target.value);
-              rail.current.scrollTop = 0;
-            },
+        button(
+          [bookmark(), "Saved"],
+          () => {
+            setMode("Feed");
+            switchTo("Saved");
           },
-          ["All", "New", "Saved"].map((x) => h("option", { key: x, value: x }, x)),
+          { className: "push", "aria-pressed": book },
         ),
       ),
-      hasNew
-        ? button("New previews ↑", fresh, { className: "action on", disabled: loading })
-        : unread > 0 &&
-            h(
+      live.isError || result.isError || summary.isError
+        ? button("Feed unavailable · Retry", () => {
+            live.refetch();
+            result.refetch();
+            if (through) summary.refetch();
+          })
+        : newer
+          ? h(
               "div",
-              { className: "line sub" },
-              h("span", {}, `${unread}${olderUnseen ? "+" : ""} new since last review`),
-              button(
-                "Mark reviewed",
-                () => {
-                  const seq = rows[0].seq;
-                  ctx.storage.set(key + ":seen", seq);
-                  setSeen(seq);
-                  setFilter("All");
-                },
-                {
-                  className: "push",
-                  disabled: olderUnseen,
-                  title: olderUnseen ? "Load older previews first" : "Mark this batch reviewed",
-                },
-              ),
-            ),
-      latest.isError &&
-        button("Feed unavailable · Retry", () => latest.refetch(), { className: "sub" }),
+              { className: "catch sub" },
+              "New previews are ready",
+              button("Show updates ↑", () => {
+                freeze(head);
+                jump();
+                setFilter("All");
+              }),
+            )
+          : catching
+            ? h(
+                "div",
+                { className: "catch sub" },
+                button("Back to feed", () => switchTo("All")),
+                total > 0 &&
+                  button(
+                    "Mark reviewed",
+                    () => {
+                      ctx.storage.set(key + ":seen", through);
+                      setSeen(through);
+                      switchTo("All");
+                    },
+                    { title: "Mark all updates through this review as seen" },
+                  ),
+              )
+            : !book && count > 0
+              ? h(
+                  "div",
+                  { className: "catch sub" },
+                  `${count} ${count === 1 ? "update" : "updates"} since your last review`,
+                  button("Catch up", () => switchTo("Catch up")),
+                )
+              : !book &&
+                !!through &&
+                through <= seen &&
+                h(
+                  "div",
+                  { className: "catch sub" },
+                  "You’re caught up.",
+                  button("Review again", () => {
+                    ctx.storage.set(key + ":seen", 0);
+                    setSeen(0);
+                    switchTo("Catch up");
+                  }),
+                ),
     ),
     h(
       "div",
       { className: "rail " + mode.toLowerCase(), ref: rail },
-      !groups.size &&
+      catching &&
+        !!total &&
+        page === 0 &&
+        h(
+          "div",
+          { className: "summary" },
+          h("h2", {}, "While you were away"),
+          h(
+            "p",
+            {},
+            `${total} ${total === 1 ? "highlight" : "highlights"} from ${data.revisions} ${data.revisions === 1 ? "preview" : "previews"} · ${data.creators} ${data.creators === 1 ? "creator" : "creators"}`,
+          ),
+          h("p", {}, titles.join("  ·  ") + (total > 3 ? "  + " + (total - 3) + " more" : "")),
+        ),
+      !total &&
         h(
           "div",
           { className: "empty" },
-          more
-            ? "No matches in this batch. Load older previews below."
-            : latest.isError
-              ? "Check that the agent plugin is enabled for this profile."
-              : latest.isPending
-                ? "Checking for previews…"
-                : filter === "Saved"
-                  ? "Bookmark a version to keep it here."
-                  : filter === "New"
-                    ? "You’re caught up."
-                    : "Ask Hermes to share a preview in Dailies. Images, clips and sounds will appear here while work continues.",
+          live.isError || result.isError
+            ? "Check that the agent plugin is enabled for this profile."
+            : result.isPending
+              ? "Checking for previews…"
+              : book
+                ? "Save a version to find it here."
+                : catching
+                  ? "You’re caught up."
+                  : "Ask Hermes to share a preview in Dailies. Work from this chat and its helpers will appear here.",
         ),
-      [...groups].map(([series, versions]) =>
-        h(Card, {
-          key: series,
+      (data?.items || []).map((first) =>
+        h(first.related ? Batch : Card, {
+          key: mode + first.id,
           ctx,
           scope,
-          versions,
+          first,
           saved,
           toggleSave,
           selected,
@@ -421,13 +669,16 @@ function Feed({ ctx, scope }) {
           add,
           seen,
           mode,
+          through,
         }),
       ),
-      more &&
+      (page > 0 || total > 24) &&
         h(
           "div",
           { className: "more" },
-          button(loading ? "Loading…" : "Load older previews", older, { disabled: loading }),
+          page > 0 && button("Previous", () => jump(page - 1)),
+          h("span", { className: "sub" }, `${page + 1} / ${Math.ceil(total / 24)}`),
+          (page + 1) * 24 < total && button("Next", () => jump(page + 1)),
         ),
     ),
     refs.length > 0 &&
@@ -484,7 +735,7 @@ export default {
       id: "feed",
       area: "panes",
       title: "Dailies",
-      data: { placement: "right", width: "420px" },
+      data: { placement: "right", width: "550px" },
       render: () => h(Pane, { ctx }),
     });
     ctx.register({

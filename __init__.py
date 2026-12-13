@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import sqlite3
 
 from hermes_constants import get_hermes_home
@@ -12,10 +13,12 @@ SCHEMA = {
     'name': 'dailies_preview',
     'description': (
         'Share meaningful image, audio and short video milestones with the user in Dailies. '
-        'Use prepare to get your private export folder. Render or copy a finished preview '
-        'there, then publish by filename with a short title and what changed. Reuse the same '
+        'Use prepare to get a private folder and auto_folder. For automatic collection, export '
+        'completed files into auto_folder with names like Garden_v01.png. For a curated title, '
+        'render or copy a finished preview into folder (not auto_folder), then publish '
+        'by filename with a short title and what changed. Reuse the same '
         'title for revisions. Skip scratch work, private content and repeated frames. '
-        'Use resolve with an id from a user Dailies reference to inspect that exact version.'
+        'Use resolve with the code after # in a Dailies reference to inspect that exact version.'
     ),
     'parameters': {'type': 'object', 'required': ['action'], 'additionalProperties': False,
                    'properties': {
@@ -35,12 +38,13 @@ def register(ctx):
         try:
             action = args.get('action')
             if action == 'prepare':
-                value = {'folder': str(store.inbox(session_id)), 'limit_mib': 16}
+                value = {'folder': str(store.inbox(session_id)), 'limit_mib': 16,
+                         'auto_folder': str(store.drop(session_id))}
             elif action == 'publish':
                 value = store.publish(session_id, args.get('filename'), args.get('title'),
                                       args.get('caption', ''))
             elif action == 'resolve':
-                value = store.resolve(session_id, args.get('id'))
+                value = store.resolve(session_id, str(args.get('id', '')).lstrip('#').lower())
             else:
                 raise ValueError('Choose prepare, publish or resolve')
             return json.dumps(value)
@@ -53,9 +57,18 @@ def register(ctx):
         if parent_session_id and child_session_id:
             store.identify(child_session_id, parent_session_id, child_subagent_id)
 
-    def on_turn(session_id='', parent_session_id='', model='', **kwargs):
+    def on_turn(session_id='', parent_session_id='', model='', user_message='', **kwargs):
         if session_id:
             store.identify(session_id, parent_session_id, model=model)
+            if isinstance(user_message, str) and re.search(r'(?i)\bDailies\b', user_message):
+                if re.search(r'#[a-f0-9]{10}\b', user_message, re.I):
+                    return {'context': 'For Dailies references use dailies_preview action resolve '
+                            'with the code after # as id. Inspect the returned file before editing.'}
+                return {'context': 'For sharing work in Dailies use dailies_preview. '
+                        'Ask delegated artists to share their own meaningful checkpoints there.'}
+
+    def on_finish(session_id='', **kwargs):
+        on_result('turn_end', None, session_id)
 
     def on_result(tool_name, result, session_id='', **kwargs):
         try:
@@ -66,4 +79,5 @@ def register(ctx):
     ctx.register_hook('subagent_start', on_child)
     ctx.register_hook('pre_llm_call', on_turn)
     ctx.register_hook('post_tool_call', on_result)
+    ctx.register_hook('post_llm_call', on_finish)
     ctx.register_tool(name='dailies_preview', toolset='dailies', schema=SCHEMA, handler=tool)
