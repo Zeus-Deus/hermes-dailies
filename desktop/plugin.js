@@ -111,12 +111,17 @@ function current(scope) {
     owner.connectionId === scope.connection
   );
 }
-async function request(ctx, scope, path, extra = {}) {
-  if (!current(scope)) throw Error("Chat changed");
+// Keep bookmarks on the durable chat, but isolate reads by the live runtime.
+// A switch can replace the runtime while an earlier REST reply is in flight.
+function readKey(scope) {
+  return [scope.key, scope.runtime];
+}
+async function request(ctx, scope, path, extra = {}, signal) {
+  if (signal?.aborted || !current(scope)) throw Error("Chat changed");
   const result = await ctx.rest(
     "/" + path + "?" + new URLSearchParams({ session: scope.sid, ...extra }),
   );
-  if (!current(scope)) throw Error("Chat changed");
+  if (signal?.aborted || !current(scope)) throw Error("Chat changed");
   return result;
 }
 function reference(item, where) {
@@ -129,7 +134,7 @@ async function loadMedia(ctx, scope, item, signal) {
     parts = [];
   do {
     if (signal.aborted) throw Error("Cancelled");
-    const r = await request(ctx, scope, "media", { key: item.id, offset });
+    const r = await request(ctx, scope, "media", { key: item.id, offset }, signal);
     if (
       r.mime !== item.mime ||
       !r.base64 ||
@@ -176,7 +181,7 @@ function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
   const [cut, slide] = useState(52),
     [bad, failed] = useState(false);
   const make = (x) => ({
-    queryKey: [ID, scope.key, "bytes", x?.id],
+    queryKey: [ID, readKey(scope), "bytes", x?.id],
     queryFn: ({ signal }) => loadMedia(ctx, scope, x, signal),
     staleTime: Infinity,
     gcTime: 2500,
@@ -280,17 +285,23 @@ function Card({ ctx, scope, first, saved, toggleSave, selected, pick, add, seen,
     [compare, setCompare] = useState(false);
   const [limit, extend] = useState(24);
   const history = useQuery({
-    queryKey: [ID, scope.key, "history", first.series, first.seq, limit],
+    queryKey: [ID, readKey(scope), "history", first.series, first.seq, limit],
     enabled: first.version > 1 && mode !== "Board",
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const items = [];
       let total = 0;
       do {
-        const page = await request(ctx, scope, "review", {
-          series: first.series,
-          through: first.seq,
-          offset: items.length,
-        });
+        const page = await request(
+          ctx,
+          scope,
+          "review",
+          {
+            series: first.series,
+            through: first.seq,
+            offset: items.length,
+          },
+          signal,
+        );
         items.push(...page.items);
         total = page.total;
         if (!page.items.length) break;
@@ -455,8 +466,8 @@ function Feed({ ctx, scope }) {
   const rail = useRef(null),
     pending = useRef(false);
   const live = useQuery({
-    queryKey: [ID, key, "head"],
-    queryFn: () => request(ctx, scope, "head"),
+    queryKey: [ID, readKey(scope), "head"],
+    queryFn: ({ signal }) => request(ctx, scope, "head", {}, signal),
     refetchInterval: 5000,
     staleTime: 0,
     retry: false,
@@ -475,22 +486,28 @@ function Feed({ ctx, scope }) {
     ...(book ? { saved: saved.join(",") } : {}),
   };
   const result = useQuery({
-    queryKey: [ID, key, "review", query],
-    queryFn: () => request(ctx, scope, "review", query),
+    queryKey: [ID, readKey(scope), "review", query],
+    queryFn: ({ signal }) => request(ctx, scope, "review", query, signal),
     enabled: through !== null,
     retry: false,
     staleTime: Infinity,
   });
   const data = result.data;
   const summary = useQuery({
-    queryKey: [ID, key, "summary", seen, through, saved],
-    queryFn: () =>
-      request(ctx, scope, "review", {
-        since: seen,
-        through,
-        highlights: true,
-        priorities: saved.join(","),
-      }),
+    queryKey: [ID, readKey(scope), "summary", seen, through, saved],
+    queryFn: ({ signal }) =>
+      request(
+        ctx,
+        scope,
+        "review",
+        {
+          since: seen,
+          through,
+          highlights: true,
+          priorities: saved.join(","),
+        },
+        signal,
+      ),
     enabled: !!through && through > seen,
     retry: false,
     staleTime: Infinity,

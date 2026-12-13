@@ -55,6 +55,51 @@ test("open from the native attachment menu without sending or touching the draft
   assert.equal(mod.opened.length, 2);
   cleanup();
 });
+test("a late read for a retired runtime cannot poison the replacement query", async () => {
+  const start = file.indexOf("function current(");
+  const end = file.indexOf("function reference(");
+  const body = file.slice(start, end);
+  const mod = await import(
+    "data:text/javascript," +
+      encodeURIComponent(`
+    const ID = 'dailies'; let runtime='old';
+    const gatewayProfile={get:()=> 'work'}, state={gateway:{get:()=> 'open'},
+      focusedSessionOwner:{get:()=>({connectionId:'local',profile:'work'})},
+      focusedStoredSessionId:{get:()=> 'stored'},focusedSessionId:{get:()=>runtime},
+      connectionId:{get:()=> 'local'}};
+    export function switchTo(next){runtime=next}
+    ${body}
+    export {request};
+    export const partition=typeof readKey==='function'?readKey:s=>s.key;
+  `)
+  );
+  const old = {
+    sid: "stored",
+    key: "work:stored",
+    connection: "local",
+    profile: "work",
+    runtime: "old",
+  };
+  const next = { ...old, runtime: "new" };
+  let finish;
+  const pending = mod.request(
+    {
+      rest: () =>
+        new Promise((r) => {
+          finish = r;
+        }),
+    },
+    old,
+    "review",
+  );
+  mod.switchTo("new");
+  finish("stale");
+  await assert.rejects(pending, /Chat changed/);
+  assert.notDeepEqual(mod.partition(old), mod.partition(next));
+  assert.equal(await mod.request({ rest: async () => "fresh" }, next, "review"), "fresh");
+  for (const key of file.matchAll(/queryKey: \[ID, ([^,]+),/g))
+    assert.equal(key[1], "readKey(scope)");
+});
 test("review views and native insertion, never auto-send", () => {
   for (const name of [
     "Catch up",
