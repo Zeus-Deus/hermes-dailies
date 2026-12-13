@@ -1,47 +1,57 @@
 # Dailies for Hermes Desktop
 
-Catch up on what your agents made without asking them to stop and explain it. Review an image, pause a clip or listen to a sound. Click **Add to chat** to put that exact revision in the normal Hermes draft. You decide what to say and when to send it.
+See what your agents made while you were away. Browse images, video and sound beside the chat, compare versions, and send feedback about the exact spot or moment you mean.
 
-**Early developer preview · Linux · not listed in the Hermes catalog.** Works with the Desktop plugin SDK and a matching agent plugin on the same backend. This is a separate community project, not a Hermes release.
+<img src="docs/screenshots/dailies.png" width="1200" alt="Dailies in Hermes Desktop: six night scenes beside the design conversation, with a saved view and the option to draft a new pass.">
 
-## Try it
+*Real Desktop plugin with selected Midnight Pier artwork. The conversation, model labels and artist assignments are demonstration data.*
 
-Use a disposable local Hermes profile for the preview. From an environment already pointing at that profile:
+## Install
+
+Community preview for recent Hermes Desktop on Linux. Uses the public plugin SDK, not a fork. Not yet reviewed or listed in the Hermes catalog. Review the source and try a separate local profile first: plugins run with your profile’s permissions.
 
 ```sh
 hermes plugins install https://github.com/Zeus-Deus/hermes-dailies --enable
 ```
 
-In Desktop, enable **Desktop** on the Dailies plugin card for the same agent. If you installed while a backend was running, reopen the test app before starting a new chat. In the chat composer, use **+ → Dailies**. You can also use **Open Dailies** in the command palette. Closing the pane leaves the conversation and collection intact.
+In **Hermes Market → Dailies**, turn on **Desktop** for the same agent. Restart the backend if it was already running, then open a chat and choose **+ → Dailies** or **Open Dailies** from the command palette. Hover the tab and click × to close it. The sidebar can also be hidden.
 
-**Existing conversations:** Dailies doesn't scan old transcripts or follow their links. If a chat predates the plugin, ask Hermes to re-share the specific existing files you approve, for example: “Share the finished renders in this folder in Dailies. Don’t rerender or modify the originals.” This requires access to the files and a tool-enabled turn. The archive begins with those copies, not the original creation dates or worker assignments.
+## Uninstall
 
-**Remove:** In the same profile run `hermes plugins uninstall hermes-dailies`, then restart the backend to unload existing hooks. This does not erase the separate preview archive. See Privacy and limits.
+```sh
+hermes plugins uninstall hermes-dailies
+```
 
-Try asking:
+Use the same profile. Turn off the Desktop switch if still enabled and restart the backend to unload existing hooks. Uninstalling does not delete your archive or local bookmarks.
 
-> Make a night scene. Share an early lighting pass and the finished one in Dailies under the same title. If you delegate, ask each artist to publish a preview as soon as it’s ready. Skip debug captures.
+## Review a project
 
-- **Feed** stacks revisions. Choose a version to inspect it. New arrivals wait behind a button so they don't move the card you're reading.
-- **Catch up** shows changes since **Mark reviewed**. It keeps the latest version per stack, groups a batch of exports behind one card, and alternates contributors so one busy worker doesn't take over. Revisions of work you saved get priority, followed by explicit milestones and captioned updates. No extra inference runs to rank them. The recap uses titles and counts, not generated claims. **Feed** keeps the full history. **Compare** slides between consecutive images. Opening a chat or saving a version doesn't mark it read. **Saved** keeps bookmarks on this device.
-- **Reel** gives each result room. **Board** lets you select several references for one draft.
-- Click an image to mark a spot, or pause audio or video at the moment you mean. **Add to chat** inserts a text reference, not a binary upload. The main agent can resolve it with `dailies_preview` using the code after `#`. When you send a reference, a short hint tells the main agent which original delegate made it, if known. For edit requests the hint recommends checking `delegate_task` list and steering the matching live worker instead of doing its work. A queued note is not a finished edit. If the delegate is gone, the parent should ask before assigning a replacement. A missing or ambiguous code fails closed. Dailies never sends, interrupts or starts a model turn.
+- **Feed** stacks versions. **Board** shows the collection and lets you pick multiple references. **Reel** gives each result room. Incoming work waits behind **Show updates** so you don’t lose your place.
+- **Catch up** shows changes since **Mark reviewed**. It groups batches and near-duplicates and alternates contributors. Revisions of saved work get priority. Ranking is local and uses no model tokens.
+- **Save** bookmarks a specific version. **Just save** does nothing else. When a turn is running, **Request one pass** sends a separate, explicit steering note asking for one alternative, a caption and a comparison. When idle, **Draft one pass** adds an editable request to chat instead. No background job starts. A queued note is not a guarantee of delivery or completion. The agent may spend tokens or use tools; the one-pass limit is a request, not a billing cap.
+- **Compare** slides between consecutive images. Click an image to mark a spot, or pause a video or sound. **Add to chat** inserts a version reference into your existing draft, not a binary upload. You choose when to send. The main agent can look up the media and check whether its original creator is available for feedback.
+
+## Bring in earlier work
+
+In a local chat choose **Import → Choose files**. Optionally click **Match this chat** to check only selected files whose names appeared in assistant media references. Review the list and confirm **Import**. This copies existing files without regenerating them. It does not scan directories, open transcript paths, fetch URLs or infer who created an old file. A name match is not proof of identity. Previously compressed or missing references may not be visible. You can still select files yourself.
+
+Import accepts up to 40 files at once, 16 MiB each. Copies include embedded metadata; check the files before importing. If an import is interrupted, incomplete bytes are bounded and pruned on later imports after ten minutes. Repeated identical imports do not create new versions.
 
 ## What gets in
 
-Dailies observes successful local `image_generate`, `video_generate` and `text_to_speech` results in the profile’s standard image, video and audio caches. It ignores remote URLs, arbitrary paths, logs and chat text. An agent with the `dailies` toolset can also share an export from a renderer or game engine:
+Dailies observes successful local `image_generate`, `video_generate` and `text_to_speech` results in the profile’s standard image, video and audio caches. Automatic capture ignores remote URLs, arbitrary paths, logs and chat text. An agent with the `dailies` toolset can also share an export from a renderer or game engine:
 
 1. Call `dailies_preview` with `action: prepare` to obtain two private, session-specific destinations. Choose one:
    - **Automatic**: configure a local renderer to write final previews to `auto_folder`. Give them descriptive names like `Garden_v01.png` and `Garden_v02.png`. Finish each file elsewhere and rename it into place atomically. Successful tool completions and the end of a turn collect changes (up to 16 files per pass). No poller wakes the agent. No further publish call is needed.
    - **Curated**: use `folder` and continue below.
 2. Render or copy a finished preview into that folder using the agent's usual authorized tools. Use a single filename, not a link or subdirectory.
-3. Call `action: publish` with `filename`, a stable `title` and an optional `caption` describing the change. To inspect a referenced snapshot, the parent calls `action: resolve` with its `id`.
+3. Call `action: publish` with `filename`, a stable `title` and an optional `caption` describing the change. To inspect a referenced snapshot, the parent calls `action: resolve` with its `id`. To return a follow-up, publish with `revises` set to the ten-character reference code, a caption explaining the change and a new filename. The plugin checks the owner, media kind and latest version before linking the result.
 
 Successive versions from the same producer, title and media kind form a stack. Repeated identical bytes are suppressed on immediate retries and first-time handoffs in the same conversation. An intentional rollback in an existing stack remains a revision. Catch up compares small RGB thumbnails of recent automatic stills by the same creator. This conservative heuristic can miss repeats or hide a small change. It never removes the originals from Feed. It needs Pillow; without it, exact matching and grouping still work. Automatic generations have no reliable shared title. For custom work, usefulness depends on what the agent chooses to publish.
 
 ## Privacy and limits
 
-- No API key, analytics, external service, folder watcher or additional inference. Uses Hermes's authenticated plugin API. The pane reads metadata in pages of 24 and checks for changes every five seconds while active. Media loads in bounded chunks near the viewport. Saved is limited to 200 local bookmarks per chat. Collection runs in agent hooks even when the pane is closed.
+- No separate key, analytics, external service or folder watcher. Browsing and importing do not invoke a model. Uses Hermes's authenticated plugin API. The pane reads metadata in pages of 24 and checks for changes every five seconds while active. Media loads in bounded chunks near the viewport. Saved is limited to 200 local bookmarks per chat. Collection runs in agent hooks even when the pane is closed.
 - Like other plugins, this runs with your environment's permissions. The plugin receives tool and lifecycle events. It retains hashed session relationships, agent labels, model names, preview metadata and media bytes, not prompts, tool logs or transcripts. The active Hermes profile is the trust boundary; not designed for mutually untrusted users sharing one profile. Only publish content appropriate for that profile. Media is copied as-is, including embedded metadata.
 - `$HERMES_HOME/dailies/` contains the SQLite archive, export folders and resolved copies. Snapshots survive source overwrites and app restarts. The archive stops accepting new media at 512 MiB of payloads. Staging and resolved files are separate and need manual housekeeping. To remove the data, stop the test backend first and remove only that profile's Dailies directory. This invalidates existing references. Desktop bookmarks and review state live separately in plugin storage.
 - JPEG, PNG, WebP, MP3, WAV, Ogg audio, MP4 and WebM, up to 16 MiB per preview. Signature checks are not a full decoder. Playback and effective transfer size depend on the Desktop build and codec. Prefer short review copies. Use a local POSIX backend with the same profile and accessible filesystem. No support claim for remote routing, Windows, cross-profile delegation, session rotation during compression or sandbox exports with separate paths.
@@ -51,7 +61,7 @@ Successive versions from the same producer, title and media kind form a stack. R
 
 ```sh
 python -m unittest discover -s tests -v
-node --test tests/desktop.mjs
+node --test tests/*.mjs
 node --input-type=module --check < desktop/plugin.js
 hermes plugins validate .
 hermes plugins doctor . --ci

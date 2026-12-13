@@ -1,4 +1,4 @@
-"""Read-only API. The client never supplies filesystem paths."""
+"""Preview API. The client never supplies filesystem paths."""
 
 import base64
 import importlib.util
@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
 from hermes_constants import get_hermes_home
+from pydantic import BaseModel, ConfigDict, Field
 
 # The host loads the dashboard file as a standalone module, outside the agent package.
 spec = importlib.util.spec_from_file_location('dailies_feed', Path(__file__).resolve().parents[1] / 'feed.py')
@@ -51,3 +52,26 @@ def media(session: str = Query(min_length=1, max_length=1024),
         raise HTTPException(404, 'Preview unavailable')
     mime, raw, size = item
     return {'mime': mime, 'size': size, 'base64': base64.b64encode(raw).decode('ascii')}
+
+class Selection(BaseModel):
+    """Local picker bytes only; the API has no path or URL reader."""
+    model_config = ConfigDict(extra='forbid', strict=True)
+    session: str = Field(min_length=1, max_length=1024)
+    transfer: str = Field(pattern='^[0-9a-f]{32}$')
+    batch: str = Field(pattern='^[0-9a-f]{32}$')
+    offset: int = Field(ge=0, lt=feed.MAX_FILE)
+    title: str = Field(min_length=1, max_length=80)
+    suffix: str = Field(max_length=5)
+    final: bool
+    content: str = Field(min_length=1, max_length=524288)
+
+
+@router.post('/import')
+def import_selection(item: Selection):
+    try:
+        return feed.Feed(get_hermes_home()).receive(
+            item.session, item.transfer, item.offset,
+            base64.b64decode(item.content, validate=True), item.final,
+            item.title, item.suffix, item.batch)
+    except ValueError as exc:
+        raise HTTPException(400, 'Could not import this selection') from exc

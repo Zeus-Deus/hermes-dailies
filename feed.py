@@ -55,6 +55,12 @@ def read_media(directory, name):
             raise ValueError('Export still changing; retry when complete')
     finally:
         os.close(fd)
+    return validate_media(suffix, raw)
+
+
+def validate_media(suffix, raw):
+    if suffix not in TYPES or not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_FILE:
+        raise ValueError('Unsupported or oversized media')
     matches = {
         'image/jpeg': raw.startswith(b'\xff\xd8\xff'),
         'image/png': raw.startswith(b'\x89PNG\r\n\x1a\n'),
@@ -122,6 +128,11 @@ class Feed:
                     id TEXT PRIMARY KEY, producer TEXT, origin TEXT, visual BLOB, batch TEXT);
                 CREATE TABLE IF NOT EXISTS imports (
                     producer TEXT, file TEXT, stamp TEXT, PRIMARY KEY (producer, file));
+                CREATE TABLE IF NOT EXISTS revisions (
+                    id TEXT PRIMARY KEY, before_id TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS incoming (
+                    owner TEXT, transfer TEXT, updated INTEGER, data BLOB,
+                    PRIMARY KEY(owner,transfer));
                 CREATE INDEX IF NOT EXISTS by_owner ON shots(owner, seq);
                 CREATE INDEX IF NOT EXISTS by_content ON shots(owner, digest);
             ''')
@@ -220,10 +231,41 @@ class Feed:
             key = row['parent']
         raise ValueError('Invalid session lineage')
 
-    def publish(self, sid, name, title, caption=''):
-        return self._record(sid, title, caption, *read_media(self.inbox(sid), name))
+    def import_media(self, sid, title, suffix, raw, batch=''):
+        if (not isinstance(title, str) or not 1 <= len(title) <= 80 or
+                re.search(r'[\\/:<>\x00-\x1f]', title)):
+            raise ValueError('Choose a short label, not a path')
+        mime, raw = validate_media(suffix, raw)
+        return self._record(sid, title, '', mime, raw, 'history', batch)
 
-    def _record(self, sid, title, caption, mime, raw, origin='shared', batch='', imported=None):
+    def receive(self, sid, transfer, offset, part, final, title, suffix, batch):
+        owner = fingerprint(sid)
+        if (not re.fullmatch('[a-f0-9]{32}', transfer) or not re.fullmatch('[a-f0-9]{32}', batch)
+                or suffix not in TYPES or not 0 < len(part) <= 384 * 1024):
+            raise ValueError('Invalid transfer')
+        now = int(time.time())
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM incoming WHERE updated<?', (now - 600,))
+            previous = db.execute('SELECT data FROM incoming WHERE owner=? AND transfer=?',
+                                  (owner, transfer)).fetchone()
+            raw = previous[0] if previous else b''
+            if offset != len(raw) or offset + len(part) > MAX_FILE:
+                raise ValueError('Unexpected offset or oversized preview')
+            raw += part
+            if not final:
+                used = db.execute('SELECT coalesce(sum(length(data)),0) FROM incoming').fetchone()[0]
+                if used + len(part) > 32 * 1024**2:
+                    raise ValueError('Too many transfers')
+                db.execute('INSERT OR REPLACE INTO incoming VALUES(?,?,?,?)', (owner, transfer, now, raw))
+                return {'offset': len(raw)}
+            db.execute('DELETE FROM incoming WHERE owner=? AND transfer=?', (owner, transfer))
+        return self.import_media(sid, title, suffix, raw, batch)
+
+    def publish(self, sid, name, title, caption='', revises=None):
+        return self._record(sid, title, caption, *read_media(self.inbox(sid), name), revises=revises)
+
+    def _record(self, sid, title, caption, mime, raw, origin='shared', batch='', imported=None, revises=None):
         title = clean(title, 80)
         if not title:
             raise ValueError('Give this preview a short title')
@@ -233,6 +275,17 @@ class Feed:
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             owner, agent, model = self._identity(db, sid)
+            before = None
+            if origin == 'history':
+                if owner != fingerprint(sid):
+                    raise ValueError('Import into the main chat')
+                agent, model = 'Earlier work', ''
+                series = fingerprint('history:' + owner + ':' + digest)
+            if revises is not None:
+                before, _ = self._reference(db, sid, revises)
+                if before['mime'].split('/')[0] != mime.split('/')[0]:
+                    raise ValueError('Revision must match the original media type')
+                series, title = before['series'], before['title']
             if imported:
                 prior = db.execute('SELECT stamp FROM imports WHERE producer=? AND file=?',
                                    imported[:2]).fetchone()
@@ -241,6 +294,10 @@ class Feed:
                 db.execute('INSERT OR REPLACE INTO imports VALUES(?,?,?)', imported)
             last = db.execute('SELECT version,digest,id FROM shots WHERE owner=? AND series=? '
                               'ORDER BY version DESC LIMIT 1', (owner, series)).fetchone()
+            if before and last['id'] != before['id']:
+                retry = db.execute('SELECT id FROM revisions WHERE before_id=?', (before['id'],)).fetchone()
+                if not retry or retry['id'] != last['id'] or last['digest'] != digest:
+                    raise ValueError('This version already has a newer preview')
             if last and last['digest'] == digest:
                 return {'id': last['id'], 'version': last['version']}
             # A handoff is not a new preview. A deliberate return to an earlier
@@ -260,6 +317,8 @@ class Feed:
                 int(time.time()), digest, raw))
             db.execute('INSERT INTO detail VALUES(?,?,?,?,?)',
                        (key, fingerprint(sid), origin, visual, clean(batch, 64)))
+            if before:
+                db.execute('INSERT INTO revisions VALUES(?,?)', (key, before['id']))
             return {'id': key, 'version': version}
 
     def listing(self, sid, before=0):
@@ -299,7 +358,8 @@ class Feed:
                     (owner, head, *keys))}
             rows = db.execute('''
                 SELECT seq, s.id, series, version, agent, model, title, caption, mime,
-                       created, producer, origin, visual, batch
+                       created, producer, origin, visual, batch,
+                       (SELECT before_id FROM revisions WHERE id=s.id) AS before_id
                 FROM shots s LEFT JOIN detail d ON d.id=s.id
                 WHERE owner=? AND seq>? AND seq<=? ORDER BY seq DESC
             ''', (owner, since, head))
@@ -363,7 +423,7 @@ class Feed:
             raise ValueError('Invalid reference')
         owner, _, _ = self._identity(db, sid)
         caller = fingerprint(sid)
-        rows = db.execute('''SELECT s.id,s.title,s.version,s.agent,s.model,d.producer,s.mime
+        rows = db.execute('''SELECT s.id,s.title,s.version,s.agent,s.model,d.producer,s.mime,s.series
             FROM shots s LEFT JOIN detail d ON s.id=d.id
             WHERE owner=? AND substr(s.id,1,?)=? AND (owner=? OR producer=?) LIMIT 2''',
             (owner, len(key), key, caller, caller)).fetchall()

@@ -18,13 +18,15 @@ SCHEMA = {
         'render or copy a finished preview into folder (not auto_folder), then publish '
         'by filename with a short title and what changed. Reuse the same '
         'title for revisions. Skip scratch work, private content and repeated frames. '
-        'Use resolve with the code after # in a Dailies reference to inspect that exact version.'
+        'Use resolve with the code after # in a Dailies reference to inspect that exact version. '
+        'For a requested follow-up, publish with revises set to that code and caption the change.'
     ),
     'parameters': {'type': 'object', 'required': ['action'], 'additionalProperties': False,
                    'properties': {
                        'action': {'type': 'string', 'enum': ['prepare', 'publish', 'resolve']},
                        'filename': {'type': 'string'}, 'title': {'type': 'string'},
                        'caption': {'type': 'string'}, 'id': {'type': 'string'},
+                       'revises': {'type': 'string', 'pattern': '^[a-f0-9]{10}$'},
                    }},
 }
 
@@ -42,7 +44,7 @@ def register(ctx):
                          'auto_folder': str(store.drop(session_id))}
             elif action == 'publish':
                 value = store.publish(session_id, args.get('filename'), args.get('title'),
-                                      args.get('caption', ''))
+                                      args.get('caption', ''), revises=args.get('revises'))
             elif action == 'resolve':
                 value = store.resolve(session_id, str(args.get('id', '')).lstrip('#').lower())
             else:

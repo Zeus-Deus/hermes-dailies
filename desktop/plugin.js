@@ -72,7 +72,8 @@ const css = `
 .dailies .handle-note{display:block;width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px;margin-top:10px;background:var(--wash);resize:vertical}
 .dailies .control{display:flex;align-items:center;gap:6px}
 .dailies .nav .outline{outline:1px solid var(--line)}
-@container (max-width:390px){.dailies .who time{display:none}
+.dailies .nav{flex-wrap:wrap}.dailies .import .choice{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.dailies .choice small{margin-left:auto;color:var(--muted)}.dailies .confirm{position:sticky;bottom:0;padding:14px 0;background:var(--ui-bg-primary,var(--background))}.dailies .offer{padding:14px var(--pad);overflow-wrap:anywhere}.dailies .offer p{font-size:13px;color:var(--muted)}.dailies .offer .action,.dailies .confirm .action{background:var(--tint);color:var(--accent);font-weight:600}.dailies .choice input{accent-color:var(--accent)}
+@container (max-width:460px){.dailies .who time{display:none}
 .dailies .nav button{padding-inline:7px;font-size:12px}
 .dailies .nav{gap:1px}
 .dailies .catch{flex-wrap:wrap;font-size:12px}
@@ -279,7 +280,21 @@ function nameFor(item) {
 function titleFor(item) {
   return item.title.replace(/^(Image|Voice|Video|Audio) · [0-9a-f]{8}$/, "$1 preview");
 }
-function Card({ ctx, scope, first, saved, toggleSave, selected, pick, add, seen, mode, through }) {
+function Card({
+  ctx,
+  scope,
+  first,
+  saved,
+  toggleSave,
+  ask,
+  requests,
+  selected,
+  pick,
+  add,
+  seen,
+  mode,
+  through,
+}) {
   const [chosen, choose] = useState(null),
     [mark, setMark] = useState(null),
     [compare, setCompare] = useState(false);
@@ -358,7 +373,7 @@ function Card({ ctx, scope, first, saved, toggleSave, selected, pick, add, seen,
           minute: "2-digit",
         }),
       ),
-      button(bookmark(), () => toggleSave(item.id), {
+      button(bookmark(), () => toggleSave(item), {
         title: saveLabel,
         "aria-label": saveLabel,
         className: savedNow ? "saved on" : "",
@@ -369,7 +384,9 @@ function Card({ ctx, scope, first, saved, toggleSave, selected, pick, add, seen,
       {},
       titleFor(item),
       h("span", { className: "sub" }, `v${item.version}`),
-      item.seq > seen && h("span", { className: "tag" }, "New"),
+      item.before_id
+        ? h("span", { className: "tag" }, "Follow-up")
+        : item.seq > seen && h("span", { className: "tag" }, "New"),
     ),
     item.caption && h("p", { className: "subtle" }, item.caption),
     h(Frame, {
@@ -399,6 +416,11 @@ function Card({ ctx, scope, first, saved, toggleSave, selected, pick, add, seen,
         title: "Insert into your draft. Nothing is sent.",
         disabled: compare,
       }),
+      savedNow &&
+        mode !== "Board" &&
+        (requests[item.id]
+          ? h("span", { className: "sub" }, requests[item.id])
+          : button("Improve once", () => ask(item))),
       mode !== "Board" &&
         previous &&
         item.mime.startsWith("image/") &&
@@ -452,7 +474,227 @@ function Batch(props) {
     h(Card, { ...props, key: item.id, first: item }),
   );
 }
+function historyNames(messages) {
+  // Match labels only. Nothing here opens a path from a conversation.
+  const names = new Set();
+  for (const m of messages) {
+    const text = m.text ?? m.content;
+    if (m.role !== "assistant" || typeof text !== "string") continue;
+    for (const match of text.matchAll(
+      /(?:^\s*MEDIA:\s*|\]\(<?)([^\n\r<>\[\]()`"|]+?\.(?:png|webp|jpg|jpeg|mp4|webm|wav|ogg|mp3))(?=[\s>)`"']|$)/gim,
+    )) {
+      if (!match[1].includes("://")) names.add(match[1].split(/[\\/]/).pop());
+      if (names.size >= 1000) return names;
+    }
+  }
+  return names;
+}
+function cleanLabel(name) {
+  const label = name
+    .replace(/\.[^.]+$/, "")
+    .replace(/^\d+[_-]/, "")
+    .replace(/[_-]+/g, " ")
+    .trim();
+  if (
+    !label ||
+    /[\\/:<>@\x00-\x1f]|[a-f0-9]{16}|[a-z0-9]{25}|password|secret|token|github pat/i.test(label)
+  )
+    return "Earlier preview";
+  return label[0].toUpperCase() + label.slice(1, 80);
+}
+function followupText(item) {
+  const key = item.id.slice(0, 10);
+  return `Dailies · ${item.mime.split("/")[0]} v${item.version} · #${key}\nI saved this direction. Make one optional improvement as a separate preview within the current task. Preserve the original. Resolve ${key} with dailies_preview. Prefer its original creator if still active. Publish once with revises=${key} and a caption explaining the change. Show me before and after. No further passes or external spending without asking.`;
+}
+async function improve(item, session, dispatch) {
+  try {
+    const reply = await dispatch("session.steer", {
+      session_id: session,
+      text: followupText(item),
+    });
+    return ["queued", "rejected"].includes(reply?.status) ? reply.status : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+function ImportWork({ ctx, scope, done, cancel }) {
+  const [files, choose] = useState([]),
+    [status, note] = useState(""),
+    [busy, lock] = useState(false);
+  const [matched, setMatched] = useState(null),
+    [checking, check] = useState(false);
+  const input = useRef(null),
+    stopped = useRef(false),
+    pending = useRef(false);
+  useEffect(() => {
+    stopped.current = false;
+    return () => {
+      stopped.current = true;
+    };
+  }, []);
+  const valid = () => !stopped.current && current(scope) && scope.connection === "local";
+  async function match() {
+    if (!valid() || !scope.runtime) return;
+    check(true);
+    try {
+      const history = await host.request("session.history", { session_id: scope.runtime });
+      if (!valid()) return;
+      const names = historyNames(history.messages || []);
+      setMatched(names);
+      choose((list) => list.map((x) => ({ ...x, checked: names.has(x.file.name) })));
+      note(
+        names.size
+          ? `${names.size} media names found. Only matching selections are checked.`
+          : "No matching history available. Select the files you recognize.",
+      );
+    } catch {
+      note("History unavailable. Select files manually.");
+    } finally {
+      check(false);
+    }
+  }
+  function select(e) {
+    const every = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!every.length) return;
+    const good = every
+      .filter(
+        (f) =>
+          f.size > 0 &&
+          f.size <= 16777216 &&
+          /\.(png|jpe?g|webp|mp4|webm|mp3|wav|ogg)$/i.test(f.name),
+      )
+      .slice(0, 40);
+    choose(
+      good.map((file) => ({
+        file,
+        title: cleanLabel(file.name),
+        checked: matched ? matched.has(file.name) : true,
+      })),
+    );
+    note(
+      good.length === every.length
+        ? ""
+        : `${every.length - good.length} skipped. Choose up to 40 supported files, 16 MiB each.`,
+    );
+  }
+  async function submit() {
+    if (pending.current || !valid()) return;
+    pending.current = true;
+    lock(true);
+    const id = () => crypto.randomUUID().replaceAll("-", ""),
+      batch = id();
+    let imported = 0,
+      failed = 0;
+    const selected = files.filter((x) => x.checked);
+    for (const { file, title } of selected) {
+      if (!valid()) break;
+      const transfer = id(),
+        suffix = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+      note(`Adding ${imported + failed + 1} of ${selected.length}…`);
+      try {
+        for (let offset = 0; offset < file.size; offset += 393216) {
+          const bytes = new Uint8Array(await file.slice(offset, offset + 393216).arrayBuffer());
+          if (!valid()) return;
+          let part = "";
+          for (let i = 0; i < bytes.length; i += 8192)
+            part += String.fromCharCode(...bytes.subarray(i, i + 8192));
+          const final = offset + bytes.length === file.size;
+          const val = await ctx.rest("/import", {
+            method: "POST",
+            body: {
+              session: scope.sid,
+              transfer,
+              batch,
+              offset,
+              title,
+              suffix,
+              final,
+              content: btoa(part),
+            },
+          });
+          if (!valid()) return;
+          if (final ? !val.id : val.offset !== offset + bytes.length)
+            throw Error("Incomplete import");
+        }
+        imported++;
+      } catch {
+        failed++;
+      }
+    }
+    pending.current = false;
+    lock(false);
+    if (valid())
+      done(
+        `${imported} imported or already present${failed ? ` · ${failed} failed` : ""}. Nothing regenerated.`,
+      );
+  }
+  const selected = files.filter((x) => x.checked).length;
+  return h(
+    "div",
+    { className: "rail import" },
+    h("h3", {}, "Bring in earlier work"),
+    h(
+      "p",
+      { className: "subtle" },
+      "Choose existing images, clips or audio. Only confirmed files are copied to this chat’s local archive, including embedded metadata. No generation.",
+    ),
+    h("input", {
+      type: "file",
+      multiple: true,
+      hidden: true,
+      ref: input,
+      accept: ".png,.jpg,.jpeg,.webp,.mp4,.webm,.mp3,.ogg,.wav",
+      onChange: select,
+    }),
+    h(
+      "div",
+      { className: "line" },
+      button("Choose files", () => input.current.click(), {
+        className: "action",
+        disabled: busy || checking,
+      }),
+      button("Match this chat", match, {
+        disabled: busy || checking,
+        title: "Check assistant media names against the selected files. No links are opened.",
+      }),
+    ),
+    h(
+      "p",
+      { className: "sub", role: "status" },
+      status || "Optional: match assistant media names in this chat. Links are never opened.",
+    ),
+    files.map(({ file, title, checked }, i) =>
+      h(
+        "label",
+        { className: "choice", key: i },
+        h("input", {
+          type: "checkbox",
+          disabled: busy || checking,
+          checked,
+          onChange: () =>
+            choose((list) => list.map((x, j) => (i === j ? { ...x, checked: !checked } : x))),
+        }),
+        h("span", {}, title),
+        h("small", {}, file.name.split(".").pop().toUpperCase()),
+      ),
+    ),
+    h(
+      "div",
+      { className: "line confirm" },
+      button("Cancel", cancel, { disabled: busy }),
+      button(`Import ${selected}`, submit, {
+        disabled: !selected || busy || checking,
+        className: "action push",
+      }),
+    ),
+  );
+}
 function Feed({ ctx, scope }) {
+  const [importing, showImport] = useState(false),
+    [follow, ask] = useState(null);
+  const busy = useValue(state.busy);
+  const [requests, record] = useState(() => ctx.storage.get(scope.key + ":requests", {}));
   const key = scope.key;
   const [mode, setMode] = useState("Feed");
   const [saved, setSaved] = useState(() => ctx.storage.get(key + ":saved", []));
@@ -547,7 +789,8 @@ function Feed({ ctx, scope }) {
       pending.current = false;
     }
   }
-  function toggleSave(id) {
+  function toggleSave(item) {
+    const id = item.id;
     if (!saved.includes(id) && saved.length >= 200) {
       setMessage("Saved is full. Remove one bookmark first.");
       return;
@@ -556,6 +799,8 @@ function Feed({ ctx, scope }) {
     const next = saved.includes(id) ? saved.filter((x) => x !== id) : [...saved, id];
     ctx.storage.set(key + ":saved", next);
     setSaved(next);
+    if (next.includes(id) && !requests[id]) ask(item);
+    else if (follow?.id === id) ask(null);
   }
   function pick(id, text) {
     const next = { ...selected };
@@ -563,6 +808,56 @@ function Feed({ ctx, scope }) {
     else next[id] = text;
     select(next);
   }
+  async function sendPass(item) {
+    if (!current(scope) || !scope.runtime || !state.busy.get() || pending.current) return;
+    const savedRequests = ctx.storage.get(key + ":requests", {});
+    if (savedRequests[item.id]) return;
+    pending.current = true;
+    const stamp = (label) => {
+      const next = ctx.storage.get(key + ":requests", {});
+      if (label) next[item.id] = label;
+      else delete next[item.id];
+      ctx.storage.set(key + ":requests", next);
+      record(next);
+    };
+    try {
+      stamp("Checking delivery");
+      ask(null);
+      const result = await improve(item, scope.runtime, (method, params) =>
+        host.request(method, params),
+      );
+      stamp(result === "queued" ? "Pass requested" : result === "unknown" ? "Check chat" : null);
+      setMessage(
+        result === "queued"
+          ? "One pass queued. Look for a new revision."
+          : result === "unknown"
+            ? "Delivery uncertain. Check the chat before retrying."
+            : "The agent is idle. Use Improve once to draft the request.",
+      );
+    } finally {
+      pending.current = false;
+    }
+  }
+  if (importing)
+    return h(
+      "div",
+      { className: "dailies" },
+      h("style", {}, css),
+      h(ImportWork, {
+        ctx,
+        scope,
+        cancel: () => showImport(false),
+        done: async (msg) => {
+          showImport(false);
+          setMessage(msg);
+          setFilter("All");
+          setMode("Board");
+          jump();
+          const latest = await live.refetch();
+          if (current(scope) && latest.data) freeze(latest.data.head);
+        },
+      }),
+    );
   const total = data?.total || 0;
   const titles = (data?.items || []).slice(0, 3).map(titleFor);
   const count = summary.data?.total || 0;
@@ -595,6 +890,15 @@ function Feed({ ctx, scope }) {
           },
           { className: "push", "aria-pressed": book },
         ),
+        scope.connection === "local" &&
+          button(
+            "Import",
+            () => {
+              ask(null);
+              showImport(true);
+            },
+            { title: "Bring in earlier work" },
+          ),
       ),
       live.isError || result.isError || summary.isError
         ? button("Feed unavailable · Retry", () => {
@@ -689,6 +993,8 @@ function Feed({ ctx, scope }) {
           first,
           saved,
           toggleSave,
+          ask,
+          requests,
           selected,
           pick,
           add,
@@ -706,6 +1012,35 @@ function Feed({ ctx, scope }) {
           (page + 1) * 24 < total && button("Next", () => jump(page + 1)),
         ),
     ),
+    follow &&
+      h(
+        "div",
+        { className: "foot offer" },
+        h("strong", {}, "Saved · " + titleFor(follow)),
+        h(
+          "p",
+          {},
+          busy
+            ? "Ask the working agent for one new version and a before/after. Uses your model budget."
+            : "Keep the original. Ask for one new version and a before/after in your next message.",
+        ),
+        h(
+          "div",
+          { className: "line" },
+          button("Just save", () => ask(null)),
+          button(
+            busy ? "Request one pass" : "Draft one pass",
+            () => {
+              if (busy) sendPass(follow);
+              else {
+                ask(null);
+                add([followupText(follow)]);
+              }
+            },
+            { className: "push action" },
+          ),
+        ),
+      ),
     refs.length > 0 &&
       h(
         "div",
@@ -714,6 +1049,7 @@ function Feed({ ctx, scope }) {
         button("Clear", () => select({})),
       ),
     message &&
+      !follow &&
       h(
         "div",
         { role: "status", className: "line foot sub" },

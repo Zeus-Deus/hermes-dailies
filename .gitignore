@@ -12,6 +12,7 @@ coverage/
 *.mp4
 *.webm
 *.png
+!docs/screenshots/dailies.png
 *.webp
 *.jpg
 *.wav

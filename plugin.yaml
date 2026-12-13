@@ -1,5 +1,5 @@
 name: hermes-dailies
-version: 0.1.0
+version: 0.2.0
 description: Review creative previews from a conversation and its subagents in Hermes Desktop.
 author: Zeus-Deus
 provides_tools:
