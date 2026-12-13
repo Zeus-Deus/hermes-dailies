@@ -739,22 +739,35 @@ export default {
   id: ID,
   name: "Dailies",
   register(ctx) {
-    ctx.register({
-      id: "feed",
-      area: "panes",
-      title: "Dailies",
-      data: { placement: "right", width: "550px" },
-      render: () => h(Pane, { ctx }),
-    });
+    // A static single-pane contribution is disabled by the host when its tab
+    // closes. A workspace tool panel instead closes only this open instance.
+    let close;
+    function open() {
+      if (close) return host.revealPane(`plugin-workspace:${ID}:feed`);
+      if (typeof host.openWorkspace !== "function") {
+        host.notify({ kind: "info", message: "Update Hermes Desktop to open Dailies." });
+        return;
+      }
+      close = host.openWorkspace(`${ID}:feed`, {
+        title: "Dailies",
+        surface: "tool-panel",
+        minWidth: "21rem",
+        render: () => h(Pane, { ctx }),
+        onClose: () => {
+          close = undefined;
+        },
+      });
+    }
+    ctx.onDispose(() => close?.());
     ctx.register({
       id: "attach",
       area: COMPOSER_AREAS.attachments,
-      data: { label: "Dailies", icon: "files-media", run: () => host.revealPane(ID + ":feed") },
+      data: { label: "Dailies", icon: "files-media", run: open },
     });
     ctx.register({
       id: "open",
       area: PALETTE_AREA,
-      data: { id: "dailies.open", label: "Open Dailies", run: () => host.revealPane(ID + ":feed") },
+      data: { id: "dailies.open", label: "Open Dailies", run: open },
     });
   },
 };

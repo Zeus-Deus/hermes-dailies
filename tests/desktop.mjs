@@ -25,14 +25,34 @@ test("open from the native attachment menu without sending or touching the draft
     const ID = 'hermes-dailies';
     const COMPOSER_AREAS = {attachments:'composer.attachments'};
     const PALETTE_AREA = 'palette';
-    const host = {revealPane: id => id};
+    export const opened = [];
+    const host = {
+      openWorkspace(id, opts) { opened.push({id,opts});return () => opts.onClose(); },
+      revealPane: id => id
+    };
     ${pane}`)
   );
-  mod.default.register({ register: (c) => contributions.push(c) });
+  let cleanup;
+  mod.default.register({
+    register: (c) => contributions.push(c),
+    onDispose: (fn) => {
+      cleanup = fn;
+    },
+  });
   const row = contributions.find((c) => c.area === "composer.attachments");
   assert.ok(row, "missing + menu contribution");
   assert.match(row.data.label, /Dailies/);
-  assert.equal(row.data.run({}), "hermes-dailies:feed");
+  assert.ok(
+    !contributions.some((c) => c.area === "panes"),
+    "a static single-pane X disables the entire plugin",
+  );
+  row.data.run({});
+  assert.equal(mod.opened.length, 1);
+  assert.equal(mod.opened[0].opts.surface, "tool-panel");
+  mod.opened[0].opts.onClose();
+  row.data.run({});
+  assert.equal(mod.opened.length, 2);
+  cleanup();
 });
 test("review views and native insertion, never auto-send", () => {
   for (const name of [
