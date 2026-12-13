@@ -1,0 +1,53 @@
+# Dailies for Hermes Desktop
+
+Catch up on what your agents made without asking them to stop and explain it. Review an image, pause a clip or listen to a sound. Click **Add to chat** to put that exact revision in the normal Hermes draft. You decide what to say and when to send it.
+
+**Early developer preview · Linux · not listed in the Hermes catalog.** Works with the Desktop plugin SDK and a matching agent plugin on the same backend. This is a separate community project, not a Hermes release.
+
+## Try it
+
+Use a disposable local Hermes profile for the preview. From an environment already pointing at that profile:
+
+```sh
+hermes plugins install https://github.com/Zeus-Deus/hermes-dailies --enable
+```
+
+In Desktop, enable **Desktop** on the Dailies plugin card for the same agent. If you installed while a backend was running, reopen the test app before starting a new chat. Use the command palette → **Open Dailies**. The first run starts empty; it doesn't import your history.
+
+Try asking:
+
+> Make a night scene. Share an early lighting pass and the finished one in Dailies under the same title. If you delegate, ask each artist to publish a preview as soon as it’s ready. Skip debug captures.
+
+- **Feed** stacks revisions. Choose a version to inspect it. New arrivals wait behind a button so they don't move the card you're reading.
+- **New** filters to changes since you last clicked **Mark reviewed**. Opening a chat or saving a version doesn't mark it read. **Saved** keeps bookmarks on this device.
+- **Reel** gives each result room. **Board** lets you select several references for one draft.
+- Click an image to mark a spot, or pause audio or video at the moment you mean. **Add to chat** inserts a text reference, not a binary upload. The main agent can resolve it with `dailies_preview`. Dailies never sends, interrupts or starts a model turn.
+
+## What gets in
+
+Dailies observes successful local `image_generate` and `text_to_speech` results in the profile's standard image and audio caches. It ignores remote URLs, arbitrary paths, logs and chat text. An agent with the `dailies` toolset can also share an export from a renderer or game engine:
+
+1. Call `dailies_preview` with `action: prepare` to obtain the calling session's export folder.
+2. Render or copy a finished preview into that folder using the agent's usual authorized tools. Use a single filename, not a link or subdirectory.
+3. Call `action: publish` with `filename`, a stable `title` and an optional `caption` describing the change. To inspect a referenced snapshot, the parent calls `action: resolve` with its `id`.
+
+Successive versions from the same producer, title and media kind form a stack. Repeated identical bytes are suppressed on immediate retries and first-time handoffs in the same conversation. An intentional rollback in an existing stack remains a revision. This is not a visual similarity model: different encodings, different camera angles and tiny changes may still appear. Automatic generations have no reliable shared title. For custom work, usefulness depends on what the agent chooses to publish.
+
+## Privacy and limits
+
+- No API key, analytics, external service, folder watcher or additional inference. Uses Hermes's authenticated plugin API. The pane reads metadata in pages of 60 and checks for changes every five seconds while active. Media loads near the viewport. Collection runs in agent hooks even when the pane is closed.
+- Like other plugins, this runs with your environment's permissions. The plugin receives tool and lifecycle events. It retains hashed session relationships, agent labels, model names, preview metadata and media bytes, not prompts, tool logs or transcripts. The active Hermes profile is the trust boundary; not designed for mutually untrusted users sharing one profile. Only publish content appropriate for that profile. Media is copied as-is, including embedded metadata.
+- `$HERMES_HOME/dailies/` contains the SQLite archive, export folders and resolved copies. Snapshots survive source overwrites and app restarts. The archive stops accepting new media at 512 MiB of payloads. Staging and resolved files are separate and need manual housekeeping. To remove the data, stop the test backend first and remove only that profile's Dailies directory. This invalidates existing references. Desktop bookmarks and review state live separately in plugin storage.
+- JPEG, PNG, WebP, MP3, WAV, Ogg audio, MP4 and WebM, up to 16 MiB per preview. Signature checks are not a full decoder. Playback and effective transfer size depend on the Desktop build and codec. Prefer short review copies. Use a local POSIX backend with the same profile and accessible filesystem. No support claim for remote routing, Windows, cross-profile delegation, session rotation during compression or sandbox exports with separate paths.
+- No direct child steering, automatic highlight movie or T3 integration in this preview. A parent can still direct a child using its normal tools after you send a message.
+
+## Development
+
+```sh
+python -m unittest discover -s tests -v
+node --input-type=module --check < desktop/plugin.js
+hermes plugins validate .
+hermes plugins doctor . --ci
+```
+
+Use a private test home, not a running personal account. For an integration check publish two revisions from one worker and a clip from another. Keep a draft open, pin the older image and click Add to chat. Confirm the draft kept its text and the transcript didn't grow. Resolve the reference from the parent and compare its bytes to the first export. Try an unrelated chat: it must neither show nor resolve the preview. Reopen the first chat and check its saved versions and unread boundary.

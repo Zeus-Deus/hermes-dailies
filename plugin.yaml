@@ -1,0 +1,10 @@
+name: hermes-dailies
+version: 0.1.0
+description: Review creative previews from a conversation and its subagents in Hermes Desktop.
+author: Zeus-Deus
+provides_tools:
+  - dailies_preview
+provides_hooks:
+  - subagent_start
+  - pre_llm_call
+  - post_tool_call
