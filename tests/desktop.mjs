@@ -42,6 +42,7 @@ test("open from the native attachment menu without sending or touching the draft
   const row = contributions.find((c) => c.area === "composer.attachments");
   assert.ok(row, "missing + menu contribution");
   assert.match(row.data.label, /Dailies/);
+  assert.equal(row.data.icon, "file-media");
   assert.ok(
     !contributions.some((c) => c.area === "panes"),
     "a static single-pane X disables the entire plugin",

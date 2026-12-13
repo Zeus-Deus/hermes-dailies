@@ -762,7 +762,7 @@ export default {
     ctx.register({
       id: "attach",
       area: COMPOSER_AREAS.attachments,
-      data: { label: "Dailies", icon: "files-media", run: open },
+      data: { label: "Dailies", icon: "file-media", run: open },
     });
     ctx.register({
       id: "open",
