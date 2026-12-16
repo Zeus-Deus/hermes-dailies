@@ -31,14 +31,24 @@ def fingerprint(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def read_media(directory, name):
+OUTPUTS = {'image_generate': ('cache/generated/images', 'image', 'image'),
+           'video_generate': ('cache/generated/videos', 'video', 'video'),
+           'text_to_speech': ('cache/audio', 'file_path', 'audio')}
+
+
+class StorageFull(ValueError):
+    pass
+
+
+def read_media(directory, name, *, directory_fd=None, window=None):
     # Only flat exports. Refuse links, pipes and partially overwritten files.
     if not isinstance(name, str) or not name or Path(name).name != name or '\\' in name:
         raise ValueError('Use a filename in the preview folder')
     suffix = Path(name).suffix.lower()
     if suffix not in TYPES:
         raise ValueError('Unsupported media type')
-    folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    folder = (os.dup(directory_fd) if directory_fd is not None else
+              os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     finally:
@@ -49,6 +59,10 @@ def read_media(directory, name):
             raise ValueError('A regular, owned file is required')
         if not 0 < before.st_size <= MAX_FILE:
             raise ValueError('Use a preview of at most 16 MiB')
+        if window is not None:
+            start, end = window
+            if not (start <= before.st_ctime <= end and start <= before.st_mtime <= end):
+                raise ValueError('Output outside this check')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             raw = stream.read(before.st_size + 1)
         if len(raw) != before.st_size or before.st_ctime_ns != os.fstat(fd).st_ctime_ns:
@@ -108,6 +122,102 @@ def similar(a, b):
     return True
 
 
+
+# Discovery only admits tool-confirmed renders in a narrow profile output layout.
+# Neither a chat message nor an arbitrary successful image read is an export.
+_OUTPUT = re.compile(r'[A-Za-z0-9][A-Za-z0-9_. -]{0,119}')
+_SKIP = re.compile(r'(?i)(?:^|[_. -])(?:refs?|references?|inputs?|uploads?|private|secrets?|'
+                   r'documents?|screen(?:shot)?|desktop|browser|credentials?|tokens?|'
+                   r'password|debug|scratch|thumb|original|source|attachments?|native-inputs)'
+                   r'(?:$|[^a-z])')
+
+
+@contextmanager
+def _discovery_lock(root):
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _render(cache, value):
+    if not isinstance(value, str) or len(value) > 1024:
+        return None
+    path = Path(value)
+    if not path.is_relative_to(cache) or str(path) != value:
+        return None
+    parts = path.relative_to(cache).parts
+    if len(parts) != 3 or not all(_OUTPUT.fullmatch(p) and not _SKIP.search(p) for p in parts):
+        return None
+    _, folder, name = parts
+    if path.suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp'):
+        return None
+    if folder.lower() in ('previews', 'renders', 'exports', 'frames'):
+        label = path.stem
+    elif re.fullmatch(r'(?i)(view|render|frame)[_-][0-9]{4,8}\.(png|jpe?g|webp)', name):
+        label = folder
+    else:
+        return None
+    stem = re.sub(r'(?i)[_. -]v\d+$', '', label)
+    series = str(path.parent / re.sub(r'(?i)[_. -]v\d+$', '', path.stem))
+    return path, stem.replace('_', ' ').replace('-', ' '), series
+
+
+def _receipt(calls, key, tool):
+    if not key or not calls:
+        return None
+    items = json.loads(calls)
+    if not isinstance(items, list):
+        return None
+    found = [i.get('function') for i in items if isinstance(i, dict) and i.get('id') == key]
+    if len(found) != 1 or not isinstance(found[0], dict) or found[0].get('name') != tool:
+        return None
+    if tool != 'vision_analyze':
+        return True
+    args = found[0].get('arguments')
+    if isinstance(args, str):
+        args = json.loads(args)
+    if isinstance(args, dict) and args.get('region') is None:
+        return args.get('image_url')
+    return None
+
+
+def _small_copy(raw):
+    # Don't fill the archive with raw engine frames or retain EXIF, prompts or filenames.
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(io.BytesIO(raw), formats=('JPEG', 'PNG', 'WEBP')) as im:
+            if im.width * im.height > 24000000 or getattr(im, 'is_animated', False):
+                raise ValueError('Not a review still')
+            im.draft('RGB', (1280, 960))
+            im.thumbnail((1280, 1280))
+            rgb = ImageOps.exif_transpose(im).convert('RGB')
+            rgb.info.clear()
+            buf = io.BytesIO()
+            rgb.save(buf, format='JPEG', quality=86)
+            return validate_media('.jpg', buf.getvalue())
+    except (SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError('Invalid image') from exc
+
+
+def _cache_read(cache, path, start, end):
+    # Pin every component, not just the leaf. Replaced history must not be presented
+    # as a version that the agent saw earlier.
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    folder = os.open(cache, flags)
+    try:
+        for part in path.relative_to(cache).parts[:-1]:
+            if part in ('', '.', '..'):
+                raise ValueError('Invalid output')
+            child = os.open(part, flags, dir_fd=folder)
+            os.close(folder)
+            folder = child
+        return read_media(None, path.name, directory_fd=folder, window=(start, end))
+    finally:
+        os.close(folder)
+
+
 class Feed:
     def __init__(self, home):
         self.home = Path(home).resolve()
@@ -117,6 +227,8 @@ class Feed:
             raise ValueError('Dailies needs a private directory')
         with self.db() as db:
             db.executescript('''
+                CREATE TABLE IF NOT EXISTS progress (
+                    owner TEXT, producer TEXT, position INTEGER, PRIMARY KEY(owner,producer));
                 CREATE TABLE IF NOT EXISTS agents (
                     sid TEXT PRIMARY KEY, parent TEXT, agent TEXT, model TEXT);
                 CREATE TABLE IF NOT EXISTS shots (
@@ -265,16 +377,19 @@ class Feed:
     def publish(self, sid, name, title, caption='', revises=None):
         return self._record(sid, title, caption, *read_media(self.inbox(sid), name), revises=revises)
 
-    def _record(self, sid, title, caption, mime, raw, origin='shared', batch='', imported=None, revises=None):
+    def _record(self, sid, title, caption, mime, raw, origin='shared', batch='', imported=None, revises=None,
+                *, series_key=None, expected_owner=None, checked_at=None):
         title = clean(title, 80)
         if not title:
             raise ValueError('Give this preview a short title')
         digest = hashlib.sha256(raw).hexdigest()
         visual = signature(mime, raw)
-        series = fingerprint(json.dumps([fingerprint(sid), title.casefold(), mime.split('/')[0]]))
+        series = fingerprint(json.dumps([fingerprint(sid), series_key or title.casefold(), mime.split('/')[0]]))
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             owner, agent, model = self._identity(db, sid)
+            if expected_owner is not None and owner != expected_owner:
+                raise ValueError('Chat changed')
             before = None
             if origin == 'history':
                 if owner != fingerprint(sid):
@@ -294,6 +409,13 @@ class Feed:
                 db.execute('INSERT OR REPLACE INTO imports VALUES(?,?,?)', imported)
             last = db.execute('SELECT version,digest,id FROM shots WHERE owner=? AND series=? '
                               'ORDER BY version DESC LIMIT 1', (owner, series)).fetchone()
+            if origin == 'render':
+                # Repeated verification and recompression are not new milestones.
+                recent = db.execute("""SELECT d.visual FROM shots s JOIN detail d ON d.id=s.id
+                    WHERE s.owner=? AND d.producer=? AND d.origin='render'
+                    ORDER BY s.seq DESC LIMIT 12""", (owner, fingerprint(sid)))
+                if any(similar(visual, row[0]) for row in recent):
+                    return None
             if before and last['id'] != before['id']:
                 retry = db.execute('SELECT id FROM revisions WHERE before_id=?', (before['id'],)).fetchone()
                 if not retry or retry['id'] != last['id'] or last['digest'] != digest:
@@ -302,24 +424,122 @@ class Feed:
                 return {'id': last['id'], 'version': last['version']}
             # A handoff is not a new preview. A deliberate return to an earlier
             # version of an existing series, on the other hand, is a change.
-            if not last:
+            if not last or origin == 'render':
                 duplicate = db.execute('SELECT id,version FROM shots WHERE owner=? AND digest=? '
                                        'ORDER BY seq DESC LIMIT 1', (owner, digest)).fetchone()
                 if duplicate:
                     return dict(duplicate)
             used = db.execute('SELECT coalesce(sum(length(data)),0) FROM shots').fetchone()[0]
             if used + len(raw) > MAX_TOTAL:
-                raise ValueError('Dailies storage full; archive the feed before adding more')
+                raise StorageFull('Dailies storage full; archive the feed before adding more')
             version = last['version'] + 1 if last else 1
             key = secrets.token_hex(12)
             db.execute('INSERT INTO shots VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)', (
                 key, owner, series, version, agent, model, title, clean(caption, 240), mime,
-                int(time.time()), digest, raw))
+                int(checked_at or time.time()), digest, raw))
             db.execute('INSERT INTO detail VALUES(?,?,?,?,?)',
                        (key, fingerprint(sid), origin, visual, clean(batch, 64)))
             if before:
                 db.execute('INSERT INTO revisions VALUES(?,?)', (key, before['id']))
             return {'id': key, 'version': version}
+
+    def _recover_output(self, sid, owner, tool, result, start, end):
+        folder, field, kind = OUTPUTS[tool]
+        payload = json.loads(result)
+        values = payload.get('file_paths') if kind == 'audio' else None
+        if not isinstance(values, list) or not values:
+            values = [payload.get(field)]
+        for value in values[:16]:
+            if not isinstance(value, str) or Path(value).parent != self.home / folder:
+                continue
+            try:
+                mime, raw = _cache_read(self.home / 'cache', Path(value), start, end)
+            except (OSError, ValueError):
+                continue
+            if mime.split('/')[0] == kind:
+                title = kind.title() + ' · ' + hashlib.sha256(raw).hexdigest()[:8]
+                self._record(sid, title, '', mime, raw, 'automatic', expected_owner=owner, checked_at=end)
+
+    def sync(self, sid):
+        """Replay structured tool receipts, never transcript links or shell output.
+
+        Only called by a local review pane. Read short pages off the agent path;
+        close the history database before opening any media or decoding an image.
+        """
+        import fcntl
+        from contextlib import closing
+        owner = fingerprint(sid)
+        state = self.home / 'state.db'
+        if state.is_symlink() or not state.is_file():
+            return {'more': False, 'unavailable': True}
+        with _discovery_lock(self.root) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {'more': True}
+            with self.db() as db:
+                root = db.execute('SELECT parent FROM agents WHERE sid=?', (owner,)).fetchone()
+                if not root or root[0]:
+                    return {'more': False}
+                positions = dict(db.execute('SELECT producer, position FROM progress WHERE owner=?', (owner,)))
+                family = dict(db.execute("SELECT sid,parent FROM agents WHERE parent != ''"))
+            with closing(sqlite3.connect(state.as_uri() + '?mode=ro', uri=True, timeout=.2)) as source:
+                source.execute('PRAGMA query_only=ON')
+                source.execute('PRAGMA trusted_schema=OFF')
+                todo = [(sid, owner)]
+                events = []
+                seen = set()
+                for actor, key in todo:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    for child, in source.execute(
+                            "SELECT id FROM sessions WHERE parent_session_id=? AND source='subagent'", (actor,)):
+                        child_key = fingerprint(child)
+                        if family.get(child_key) == key:
+                            todo.append((child, child_key))
+                    # No chat text. Require the exact assistant call in the same
+                    # producer's preceding tool batch, not a quoted path or basename.
+                    rows = source.execute("""
+                        SELECT m.id, s.started_at, m.timestamp, m.tool_call_id, m.tool_name,
+                          CASE WHEN m.tool_name!='vision_analyze' THEN substr(m.content,1,32768) END,
+                          (SELECT CASE WHEN length(a.tool_calls)<=262144 THEN a.tool_calls END
+                           FROM messages a WHERE a.session_id=m.session_id AND a.id<m.id
+                             AND a.role='assistant' AND a.tool_calls IS NOT NULL
+                           ORDER BY a.id DESC LIMIT 1)
+                        FROM messages m JOIN sessions s ON s.id=m.session_id
+                        WHERE m.session_id=? AND m.id>? AND m.role='tool'
+                          AND m.tool_name IN ('vision_analyze','image_generate','video_generate','text_to_speech')
+                          AND json_type(CASE WHEN length(m.content)<=131072 AND json_valid(m.content)
+                                            THEN m.content ELSE '{}' END, '$.success')='true'
+                        ORDER BY m.id LIMIT 17
+                    """, (actor, positions.get(key, 0)))
+                    events.extend((i, actor, key, start, end, call, tool, result, calls)
+                                  for i, start, end, call, tool, result, calls in rows)
+                    events = sorted(events)[:17]
+            for i, actor, key, start, end, call, tool, result, calls in events[:16]:
+                try:
+                    receipt = _receipt(calls, call, tool)
+                    candidate = _render(self.home / 'cache', receipt)
+                    if receipt is True:
+                        self._recover_output(actor, owner, tool, result, start, end)
+                    elif candidate:
+                        path, title, series = candidate
+                        _, raw = _cache_read(self.home / 'cache', path, start, end)
+                        self._record(actor, title, '', *_small_copy(raw), 'render',
+                                     batch=fingerprint(f'{key}:{int(end)//900}'),
+                                     series_key=fingerprint(series), expected_owner=owner, checked_at=end)
+                except StorageFull:
+                    return {'full': True, 'more': False}
+                except (ValueError, OSError, TypeError, RecursionError):
+                    # Missing, replaced, malformed or unsupported evidence is not a preview.
+                    pass
+                positions[key] = i
+            if events:
+                with self.db() as db:
+                    db.executemany('INSERT OR REPLACE INTO progress VALUES (?,?,?)',
+                                   [(owner, key, pos) for key, pos in positions.items()])
+            return {'more': len(events) > 16}
 
     def listing(self, sid, before=0):
         with self.db() as db:
@@ -483,9 +703,7 @@ class Feed:
         if not sid:
             return
         self.collect(sid)
-        spec = {'image_generate': ('cache/generated/images', 'image', 'image'),
-                'video_generate': ('cache/generated/videos', 'video', 'video'),
-                'text_to_speech': ('cache/audio', 'file_path', 'audio')}.get(tool)
+        spec = OUTPUTS.get(tool)
         if not spec:
             return
         if isinstance(result, str):

@@ -690,6 +690,22 @@ function ImportWork({ ctx, scope, done, cancel }) {
     ),
   );
 }
+async function readHead(ctx, scope, signal) {
+  const valid = () => !signal?.aborted && current(scope);
+  if (!valid()) throw Error("Chat changed");
+  if (scope.connection !== "local") return request(ctx, scope, "head", {}, signal);
+  try {
+    const result = await ctx.rest("/sync", { method: "POST", body: { session: scope.sid } });
+    if (!valid()) throw Error("Chat changed");
+    if (!Number.isSafeInteger(result?.head)) throw Error("Invalid preview status");
+    return result;
+  } catch {
+    if (!valid()) throw Error("Chat changed");
+    // Older gateways can still display saved work during a rolling update.
+    return { ...(await request(ctx, scope, "head", {}, signal)), unavailable: true };
+  }
+}
+
 function Feed({ ctx, scope }) {
   const [importing, showImport] = useState(false),
     [follow, ask] = useState(null);
@@ -709,8 +725,8 @@ function Feed({ ctx, scope }) {
     pending = useRef(false);
   const live = useQuery({
     queryKey: [ID, readKey(scope), "head"],
-    queryFn: ({ signal }) => request(ctx, scope, "head", {}, signal),
-    refetchInterval: 5000,
+    queryFn: ({ signal }) => readHead(ctx, scope, signal),
+    refetchInterval: (q) => (q.state.data?.more ? 600 : 5000),
     staleTime: 0,
     retry: false,
   });
@@ -900,6 +916,11 @@ function Feed({ ctx, scope }) {
             { title: "Bring in earlier work" },
           ),
       ),
+      live.data?.full
+        ? h("div", { className: "sub" }, "Preview storage is full. Existing work is still available.")
+        : live.data?.unavailable
+          ? h("div", { className: "sub" }, "Automatic discovery unavailable. You can still import files.")
+          : live.data?.more && !!head && h("div", { className: "sub" }, "Collecting earlier previews…"),
       live.isError || result.isError || summary.isError
         ? button("Feed unavailable · Retry", () => {
             live.refetch();
@@ -977,13 +998,15 @@ function Feed({ ctx, scope }) {
           { className: "empty" },
           live.isError || result.isError
             ? "Check that the agent plugin is enabled for this profile."
-            : result.isPending
+            : live.isPending || result.isPending || (live.data?.more && !head)
               ? "Checking for previews…"
               : book
                 ? "Save a version to find it here."
                 : catching
                   ? "You’re caught up."
-                  : "Ask Hermes to share a preview in Dailies. Work from this chat and its helpers will appear here.",
+                  : scope.connection === "local"
+                    ? "No previews yet. Supported renders, images, clips and audio appear here automatically. Use Import for other files."
+                    : "No shared previews yet. Automatic discovery needs a local chat.",
         ),
       (data?.items || []).map((first) =>
         h(first.related ? Batch : Card, {

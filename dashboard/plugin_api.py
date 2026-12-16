@@ -27,6 +27,18 @@ def head(session: str = Query(min_length=1, max_length=1024)):
     return {'head': feed.Feed(get_hermes_home()).head(session)}
 
 
+class SyncRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    session: str = Field(min_length=1, max_length=1024)
+
+
+@router.post('/sync')
+def sync(item: SyncRequest):
+    store = feed.Feed(get_hermes_home())
+    status = store.sync(item.session)
+    return {'head': store.head(item.session), **status}
+
+
 @router.get('/review')
 def review(session: str = Query(min_length=1, max_length=1024),
            since: int = Query(0, ge=0, le=2**63-1),
