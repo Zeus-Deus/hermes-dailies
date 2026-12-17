@@ -26,7 +26,7 @@ Use the same profile. Turn off the Desktop switch if still enabled and restart t
 
 ## Review a project
 
-- **Feed** stacks versions. **Board** shows the collection and lets you pick multiple references. **Reel** gives each result room. Incoming work waits behind **Show updates** so you don’t lose your place.
+- **Feed** stacks versions. **Board** shows the collection and lets you pick multiple references. **Reel** gives each result room. New work appears at the top while you’re there. Scrolled down or paging, it waits behind **Jump to latest** so you don’t lose your place. Scrolling back reuses previews you already viewed.
 - **Catch up** shows changes since **Mark reviewed**. It groups batches and near-duplicates and alternates contributors. Revisions of saved work get priority. Ranking is local and uses no model tokens.
 - **Save** bookmarks a specific version. **Just save** does nothing else. When a turn is running, **Request one pass** sends a separate, explicit steering note asking for one alternative, a caption and a comparison. When idle, **Draft one pass** adds an editable request to chat instead. No background job starts. A queued note is not a guarantee of delivery or completion. The agent may spend tokens or use tools; the one-pass limit is a request, not a billing cap.
 - **Compare** slides between consecutive images. Click an image to mark a spot, or pause a video or sound. **Add to chat** inserts a version reference into your existing draft, not a binary upload. You choose when to send. The main agent can look up the media and check whether its original creator is available for feedback.
@@ -39,7 +39,7 @@ Import accepts up to 40 files at once, 16 MiB each. Copies include embedded meta
 
 ## Automatic review while you work
 
-Open **+ → Dailies** in the local chat. You don't need to send a message. The pane checks for completed work, including earlier results from the current conversation and its registered helpers. A long first review fills in batches. **Show updates ↑** brings the latest batch into view without moving a shot you're reviewing.
+Open **+ → Dailies** in the local chat. You don't need to send a message. The pane checks for completed work, including earlier results from the current conversation and its registered helpers. A long first review fills in batches. Newest work is always first. **Jump to latest ↑** brings it into view without moving a shot you're reviewing.
 
 - The local backend uses read-only, session-bound tool records in the profile’s `state.db`, not paths in chat prose or terminal logs. It pairs successful results with their exact tool call. Both Hermes and Dailies must agree on delegated ownership. No project scans, model turns or external requests.
 - Besides the normal generation caches, a successful full-image `vision_analyze` check can surface a still in `$HERMES_HOME/cache/<task>/{previews,renders,exports,frames}/` or a numbered `view_00000`, `frame_00000` or `render_00000` file under `<task>/<pass>/`. Only regular, owned PNG, JPEG or WebP files from the session's time window qualify. Links, crops, URLs, replaced files, reserved input/reference names and arbitrary folders are skipped. Keep private material out of these output folders: location and name checks cannot tell what an image depicts.

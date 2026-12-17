@@ -111,3 +111,34 @@ test("review views and native insertion, never auto-send", () => {
     assert.ok(file.includes(name), name);
   assert.doesNotMatch(file, /host\.composer\.(submit|setDraft)/);
 });
+test("scrolling back reuses viewed previews within a bounded, runtime-isolated cache", async () => {
+  const start = file.indexOf("async function loadMedia(");
+  const code = file.slice(start, file.indexOf("function Frame("));
+  const mod = await import(
+    "data:text/javascript," +
+      encodeURIComponent(`
+    const ID = 'dailies';
+    const readKey = s => [s.key, s.runtime];
+    export const reads = [];
+    async function request(_, scope, path, extra) {
+      reads.push(extra.key);
+      const raw = extra.key.startsWith('big') ? 'A'.repeat(300000) : 'AAAA';
+      return { mime: 'image/jpeg', size: atob(raw).length, base64: raw };
+    }
+    ${code}
+    export { viewed, SHELF };`),
+  );
+  const scope = { key: "chat", runtime: "one" };
+  const item = { id: "a".repeat(24), mime: "image/jpeg" };
+  const signal = new AbortController().signal;
+  const first = await mod.viewed(null, scope, item, signal);
+  assert.equal(await mod.viewed(null, scope, item, signal), first);
+  assert.equal(mod.reads.length, 1, "scrolling back must not re-read the same bytes");
+  await mod.viewed(null, { ...scope, runtime: "two" }, item, signal);
+  assert.equal(mod.reads.length, 2, "a replaced runtime must not reuse another read");
+  const many = Math.ceil(mod.SHELF / 300000) + 4;
+  for (let i = 0; i < many; i++)
+    await mod.viewed(null, scope, { id: "big" + i, mime: "image/jpeg" }, signal);
+  await mod.viewed(null, scope, { id: "big0", mime: "image/jpeg" }, signal);
+  assert.equal(mod.reads.filter((k) => k === "big0").length, 2, "the cache must stay bounded");
+});

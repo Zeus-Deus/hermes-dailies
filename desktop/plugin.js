@@ -153,6 +153,39 @@ async function loadMedia(ctx, scope, item, signal) {
   if (offset !== size) throw Error("Invalid length");
   return `data:${item.mime};base64,${parts.join("")}`;
 }
+// Recently viewed previews, so scrolling back does not re-read every chunk.
+// Bounded by size and keyed by the live runtime, like every other read.
+const SHELF = 96 * 1024 * 1024;
+const shelf = new Map();
+let shelved = 0;
+function shelfKey(scope, item) {
+  return JSON.stringify([...readKey(scope), item.id]);
+}
+function kept(scope, item) {
+  const key = shelfKey(scope, item),
+    value = shelf.get(key);
+  if (value !== undefined) {
+    shelf.delete(key);
+    shelf.set(key, value);
+  }
+  return value;
+}
+async function viewed(ctx, scope, item, signal) {
+  const hit = kept(scope, item);
+  if (hit !== undefined) return hit;
+  const value = await loadMedia(ctx, scope, item, signal);
+  if (value.length > SHELF / 8) return value;
+  const key = shelfKey(scope, item);
+  shelved += value.length - (shelf.get(key)?.length || 0);
+  shelf.delete(key);
+  shelf.set(key, value);
+  for (const [old, data] of shelf) {
+    if (shelved <= SHELF) break;
+    shelf.delete(old);
+    shelved -= data.length;
+  }
+  return value;
+}
 function Frame(props) {
   const box = useRef(null),
     [visible, show] = useState(false),
@@ -183,7 +216,8 @@ function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
     [bad, failed] = useState(false);
   const make = (x) => ({
     queryKey: [ID, readKey(scope), "bytes", x?.id],
-    queryFn: ({ signal }) => loadMedia(ctx, scope, x, signal),
+    queryFn: ({ signal }) => viewed(ctx, scope, x, signal),
+    initialData: () => (x ? kept(scope, x) : undefined),
     staleTime: Infinity,
     gcTime: 2500,
     retry: false,
@@ -705,6 +739,17 @@ async function readHead(ctx, scope, signal) {
     return { ...(await request(ctx, scope, "head", {}, signal)), unavailable: true };
   }
 }
+// Same filter and page: keep its cards mounted while a newer window loads.
+function sameView(a, b) {
+  return !!a && ["offset", "since", "highlights", "saved", "priorities"].every((k) => a[k] === b[k]);
+}
+// Show the newest work unless the reader is mid-review: paging, scrolled down,
+// selecting or in a filtered window they may mark reviewed.
+function freshest(through, head, reading) {
+  if (!Number.isSafeInteger(head)) return through;
+  if (!through || !reading || through > head) return head;
+  return through;
+}
 
 function Feed({ ctx, scope }) {
   const [importing, showImport] = useState(false),
@@ -726,17 +771,23 @@ function Feed({ ctx, scope }) {
   const live = useQuery({
     queryKey: [ID, readKey(scope), "head"],
     queryFn: ({ signal }) => readHead(ctx, scope, signal),
-    refetchInterval: (q) => (q.state.data?.more ? 600 : 5000),
+    refetchInterval: (q) => (q.state.data?.more ? 150 : 5000),
     staleTime: 0,
     retry: false,
   });
   const head = live.data?.head;
+  const refs = Object.values(selected);
+  const reading = () =>
+    filter !== "All" || page > 0 || refs.length > 0 || (rail.current?.scrollTop || 0) > 48;
   useEffect(() => {
-    if (head !== undefined) freeze((v) => (v && v <= head ? v : head));
+    if (head !== undefined) freeze((v) => freshest(v, head, reading()));
   }, [head]);
   const newer = head > through && through > 0;
   const catching = filter === "Catch up",
     book = filter === "Saved";
+  function latest() {
+    if (head) freeze(head);
+  }
   const query = {
     through: through || 0,
     offset: page * 24,
@@ -747,6 +798,8 @@ function Feed({ ctx, scope }) {
     queryKey: [ID, readKey(scope), "review", query],
     queryFn: ({ signal }) => request(ctx, scope, "review", query, signal),
     enabled: through !== null,
+    // Keep the cards mounted while a newer window of the same view loads.
+    placeholderData: (previous, last) => (sameView(last?.queryKey[3], query) ? previous : undefined),
     retry: false,
     staleTime: Infinity,
   });
@@ -777,13 +830,13 @@ function Feed({ ctx, scope }) {
   function switchTo(type) {
     setFilter(type);
     jump();
+    if (type === "All") latest();
     if (type === "Catch up") {
       setMode("Feed");
       setPriorities(saved);
       freeze(head || through);
     }
   }
-  const refs = Object.values(selected);
   async function add(refs) {
     if (pending.current) return;
     if (!current(scope) || !scope.runtime) {
@@ -894,6 +947,7 @@ function Feed({ ctx, scope }) {
               setMode(v);
               if (filter !== "All") setFilter("All");
               jump();
+              latest();
             },
             { key: v, "aria-pressed": filter === "All" && mode === v },
           ),
@@ -920,7 +974,7 @@ function Feed({ ctx, scope }) {
         ? h("div", { className: "sub" }, "Preview storage is full. Existing work is still available.")
         : live.data?.unavailable
           ? h("div", { className: "sub" }, "Automatic discovery unavailable. You can still import files.")
-          : live.data?.more && !!head && h("div", { className: "sub" }, "Collecting earlier previews…"),
+          : live.data?.more && !!head && h("div", { className: "sub" }, "Collecting recent previews…"),
       live.isError || result.isError || summary.isError
         ? button("Feed unavailable · Retry", () => {
             live.refetch();
@@ -931,11 +985,11 @@ function Feed({ ctx, scope }) {
           ? h(
               "div",
               { className: "catch sub" },
-              "New previews are ready",
-              button("Show updates ↑", () => {
-                freeze(head);
-                jump();
+              "Newer previews are ready",
+              button("Jump to latest ↑", () => {
                 setFilter("All");
+                jump();
+                latest();
               }),
             )
           : catching
@@ -977,7 +1031,14 @@ function Feed({ ctx, scope }) {
     ),
     h(
       "div",
-      { className: "rail " + mode.toLowerCase(), ref: rail },
+      {
+        className: "rail " + mode.toLowerCase(),
+        ref: rail,
+        // Back at the top, catch up without a click.
+        onScroll: (e) => {
+          if (newer && e.currentTarget.scrollTop <= 48 && !reading()) latest();
+        },
+      },
       catching &&
         !!total &&
         page === 0 &&
@@ -1082,6 +1143,14 @@ function Feed({ ctx, scope }) {
   );
 }
 function Pane({ ctx }) {
+  // Closing Dailies releases every cached preview.
+  useEffect(
+    () => () => {
+      shelf.clear();
+      shelved = 0;
+    },
+    [],
+  );
   const sid = useValue(state.focusedStoredSessionId),
     runtime = useValue(state.focusedSessionId);
   const owner = useValue(state.focusedSessionOwner),
