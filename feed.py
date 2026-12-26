@@ -8,12 +8,19 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import sqlite3
 import stat
+import subprocess
+import tempfile
+import threading
 import time
 
-MAX_FILE = 16 * 1024**2
-MAX_TOTAL = 512 * 1024**2
+MAX_FILE = 200 * 1024**2
+MAX_TOTAL = 10 * 1024**3
+MAX_CHUNK = 3 * 1024**2
+MAX_STILL = 16 * 1024**2  # Raw engine frames that become small review copies.
+KEEP_FREE = 2 * 1024**3   # Never be the reason a machine runs out of disk.
 TYPES = {
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
     '.webp': 'image/webp', '.mp4': 'video/mp4', '.webm': 'video/webm',
@@ -40,7 +47,9 @@ class StorageFull(ValueError):
     pass
 
 
-def read_media(directory, name, *, directory_fd=None, window=None):
+@contextmanager
+def open_media(directory, name, *, directory_fd=None, window=None, posted=None):
+    """Yield (mime, fd, stat) for one finished export. Callers copy it, then check `unchanged`."""
     # Only flat exports. Refuse links, pipes and partially overwritten files.
     if not isinstance(name, str) or not name or Path(name).name != name or '\\' in name:
         raise ValueError('Use a filename in the preview folder')
@@ -58,23 +67,54 @@ def read_media(directory, name, *, directory_fd=None, window=None):
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_uid != os.getuid():
             raise ValueError('A regular, owned file is required')
         if not 0 < before.st_size <= MAX_FILE:
-            raise ValueError('Use a preview of at most 16 MiB')
+            raise ValueError(f'Use a preview of at most {MAX_FILE // 1024**2} MiB')
         if window is not None:
             start, end = window
             if not (start <= before.st_ctime <= end and start <= before.st_mtime <= end):
                 raise ValueError('Output outside this check')
-        with os.fdopen(fd, 'rb', closefd=False) as stream:
-            raw = stream.read(before.st_size + 1)
-        if len(raw) != before.st_size or before.st_ctime_ns != os.fstat(fd).st_ctime_ns:
-            raise ValueError('Export still changing; retry when complete')
+        # Moving or relabelling a file later is fine; new contents were never posted.
+        if posted is not None and before.st_mtime > posted + 2:
+            raise ValueError('Changed after it was posted')
+        yield check_signature(suffix, os.pread(fd, 128, 0)), fd, before
     finally:
         os.close(fd)
-    return validate_media(suffix, raw)
+
+
+def unchanged(fd, before):
+    now = os.fstat(fd)
+    if (now.st_size, now.st_ctime_ns) != (before.st_size, before.st_ctime_ns):
+        raise ValueError('Export still changing; retry when complete')
+
+
+def read_still(opened):
+    _, fd, before = opened
+    if before.st_size > MAX_STILL:
+        raise ValueError('Not a review still')
+    raw = os.pread(fd, before.st_size, 0)
+    unchanged(fd, before)
+    return raw
+
+
+def copy_file(source, target, size):
+    """Copy between descriptors. Filesystems with reflinks share the blocks."""
+    done = 0
+    while done < size:
+        try:
+            step = os.copy_file_range(source, target, size - done, done, done)
+        except (AttributeError, OSError):
+            step = os.pwrite(target, os.pread(source, 1024**2, done), done)
+        if not step:
+            raise ValueError('Export still changing; retry when complete')
+        done += step
 
 
 def validate_media(suffix, raw):
     if suffix not in TYPES or not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_FILE:
         raise ValueError('Unsupported or oversized media')
+    return check_signature(suffix, raw[:128]), raw
+
+
+def check_signature(suffix, raw):
     matches = {
         'image/jpeg': raw.startswith(b'\xff\xd8\xff'),
         'image/png': raw.startswith(b'\x89PNG\r\n\x1a\n'),
@@ -83,20 +123,20 @@ def validate_media(suffix, raw):
         'audio/ogg': raw.startswith(b'OggS'),
         'audio/mpeg': raw.startswith((b'ID3', b'\xff\xfb', b'\xff\xf3', b'\xff\xf2')),
         'video/mp4': raw[4:8] == b'ftyp',
-        'video/webm': raw.startswith(b'\x1aE\xdf\xa3') and b'webm' in raw[:128],
+        'video/webm': raw.startswith(b'\x1aE\xdf\xa3') and b'webm' in raw,
     }
     if not matches[TYPES[suffix]]:
         raise ValueError('Media signature does not match the extension')
-    return TYPES[suffix], raw
+    return TYPES[suffix]
 
 
-def signature(mime, raw):
+def signature(mime, path):
     """A low-resolution RGB print; only used to collapse lookalikes in Catch up."""
     if not mime.startswith('image/'):
         return None
     try:
         from PIL import Image, ImageOps
-        with Image.open(io.BytesIO(raw), formats=('JPEG', 'PNG', 'WEBP')) as im:
+        with Image.open(path, formats=('JPEG', 'PNG', 'WEBP')) as im:
             if im.width * im.height > 24000000 or getattr(im, 'is_animated', False):
                 return None
             im.draft('RGB', (160, 160))
@@ -201,21 +241,75 @@ def _small_copy(raw):
         raise ValueError('Invalid image') from exc
 
 
-def _cache_read(cache, path, start, end):
+@contextmanager
+def open_pinned(base, path, **checks):
     # Pin every component, not just the leaf. Replaced history must not be presented
     # as a version that the agent saw earlier.
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    folder = os.open(cache, flags)
+    folder = os.open(base, flags)
     try:
-        for part in path.relative_to(cache).parts[:-1]:
+        for part in path.relative_to(base).parts[:-1]:
             if part in ('', '.', '..'):
                 raise ValueError('Invalid output')
             child = os.open(part, flags, dir_fd=folder)
             os.close(folder)
             folder = child
-        return read_media(None, path.name, directory_fd=folder, window=(start, end))
+        with open_media(None, path.name, directory_fd=folder, **checks) as opened:
+            yield opened
     finally:
         os.close(folder)
+
+
+# Hermes shows a file to the user when a reply contains `MEDIA:/path`. That line is the
+# delivery itself, so it is the one place in a reply where a path may be opened. Examples
+# in code or quotes are not deliveries, and neither is a path in ordinary prose.
+_POSTED = re.compile(
+    r'MEDIA:[ \t]*(?:`([^`\n]+)`|"([^"\n]+)"|((?:~|/)[^\n`"<>|]*?\.(?:jpe?g|png|webp|mp4|webm|wav|ogg|mp3))'
+    r'(?=[\s`"\'*_,;:)\]}\[]|\.(?:\s|$)|$))', re.I)
+
+
+def posted_files(text):
+    if not isinstance(text, str) or 'MEDIA:' not in text:
+        return []
+    text = re.sub(r'(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)', ' ', text)
+    text = re.sub(r'(?m)^[ \t]*>.*$', ' ', text)
+    text = re.sub(r'`[^`\n]*`', lambda m: ' ' if 'MEDIA:' in m[0] else m[0], text)
+    found = {}
+    for match in _POSTED.finditer(text):
+        value = next(filter(None, match.groups())).strip()
+        if len(value) > 1024:
+            continue
+        path = Path(os.path.expanduser(value))
+        if path.is_absolute() and '..' not in path.parts and path.suffix.lower() in TYPES:
+            found[path] = None
+    return list(found)
+
+
+def label_for(path, kind, digest):
+    label = re.sub(r'(?i)[_. -]v\d+$', '', path.stem)
+    label = clean(re.sub(r'[_-]+', ' ', re.sub(r'^\d+[_-]', '', label)), 80)
+    if not label or re.search(r'(?i)[a-f0-9]{16}|[a-z0-9]{25}|password|secret|token', label):
+        return f'{kind.title()} · {digest[:8]}'
+    return label[0].upper() + label[1:]
+
+
+class Clip:
+    """A finished private copy. Nothing reads the source again."""
+    def __init__(self, mime, path, digest, size):
+        self.mime, self.path, self.digest, self.size = mime, path, digest, size
+        self.kind = mime.split('/')[0]
+
+
+_STILLS = threading.Lock()
+
+
+def chosen(item):
+    """Work an agent deliberately put in front of the user, not routine output."""
+    return item['origin'] in ('shared', 'posted')
+
+
+def newest(item):
+    return -item['created'], -item['seq']
 
 
 class Feed:
@@ -242,9 +336,7 @@ class Feed:
                     producer TEXT, file TEXT, stamp TEXT, PRIMARY KEY (producer, file));
                 CREATE TABLE IF NOT EXISTS revisions (
                     id TEXT PRIMARY KEY, before_id TEXT NOT NULL UNIQUE);
-                CREATE TABLE IF NOT EXISTS incoming (
-                    owner TEXT, transfer TEXT, updated INTEGER, data BLOB,
-                    PRIMARY KEY(owner,transfer));
+                CREATE TABLE IF NOT EXISTS files (digest TEXT PRIMARY KEY, size INTEGER);
                 CREATE INDEX IF NOT EXISTS by_owner ON shots(owner, seq);
                 CREATE INDEX IF NOT EXISTS by_content ON shots(owner, digest);
             ''')
@@ -258,6 +350,64 @@ class Feed:
                 yield db
         finally:
             db.close()
+
+    def _private(self, name):
+        path = self.root / name
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise ValueError('Unsafe preview directory')
+        return path
+
+    def _staging(self):
+        folder = self._private('staging')
+        for path in folder.iterdir():
+            try:
+                if path.stat().st_mtime < time.time() - 600:
+                    path.unlink()
+            except OSError:
+                pass
+        return folder
+
+    def _used(self, db):
+        # Work saved by earlier versions stays inside the database.
+        return (db.execute('SELECT coalesce(sum(length(data)),0) FROM shots').fetchone()[0] +
+                db.execute('SELECT coalesce(sum(size),0) FROM files').fetchone()[0])
+
+    def _room(self, size):
+        with self.db() as db:
+            used = self._used(db)
+        if used + size > MAX_TOTAL or shutil.disk_usage(self.root).free - size < KEEP_FREE:
+            raise StorageFull('Dailies storage is full on this machine. Tell the user; do not retry')
+
+    def status(self):
+        try:
+            self._room(1024**2)
+        except StorageFull:
+            return {'full': True}
+        return {}
+
+    @contextmanager
+    def _hold(self, mime, source, before=None):
+        """Copy bytes or an open file into private staging, then hash that copy."""
+        size = before.st_size if before else len(source)
+        self._room(size)
+        fd, name = tempfile.mkstemp(dir=self._staging())
+        try:
+            with os.fdopen(fd, 'w+b') as out:
+                if before:
+                    copy_file(source, out.fileno(), size)
+                    unchanged(source, before)
+                else:
+                    out.write(source)
+                    out.flush()
+                out.seek(0)
+                digest = hashlib.file_digest(out, 'sha256').hexdigest()
+            yield Clip(mime, Path(name), digest, size)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def _open_saved(self, digest):
+        return os.open(self.root / 'media' / digest, os.O_RDONLY | os.O_NOFOLLOW)
 
     def inbox(self, sid):
         folder = self.root / ('in-' + fingerprint(sid))
@@ -298,19 +448,16 @@ class Feed:
         for _, name, key, stamp in sorted(pending):
             if count >= 16 or size >= MAX_FILE:
                 break
-            try:
-                mime, raw = read_media(folder, name)
-            except (ValueError, OSError):
-                continue
-            size += len(raw)
             stem = re.sub(r'(?i)[_. -]v[0-9]+$', '', Path(name).stem).replace('_', ' ')
             try:
-                self._record(sid, stem or 'Preview', '', mime, raw, 'export', batch,
-                             imported=(producer, key, stamp))
-            except ValueError as exc:
-                if str(exc) != 'Invalid image':
-                    raise
+                with open_media(folder, name) as (mime, fd, before), self._hold(mime, fd, before) as clip:
+                    self._record(sid, stem or 'Preview', '', clip, 'export', batch,
+                                 imported=(producer, key, stamp))
+            except StorageFull:
+                raise
+            except (ValueError, OSError):
                 continue
+            size += clip.size
             count += 1
         return count
 
@@ -347,43 +494,52 @@ class Feed:
         if (not isinstance(title, str) or not 1 <= len(title) <= 80 or
                 re.search(r'[\\/:<>\x00-\x1f]', title)):
             raise ValueError('Choose a short label, not a path')
-        mime, raw = validate_media(suffix, raw)
-        return self._record(sid, title, '', mime, raw, 'history', batch)
+        with self._hold(*validate_media(suffix, raw)) as clip:
+            return self._record(sid, title, '', clip, 'history', batch)
 
     def receive(self, sid, transfer, offset, part, final, title, suffix, batch):
         owner = fingerprint(sid)
         if (not re.fullmatch('[a-f0-9]{32}', transfer) or not re.fullmatch('[a-f0-9]{32}', batch)
                 or suffix not in TYPES or not 0 < len(part) <= 384 * 1024):
             raise ValueError('Invalid transfer')
-        now = int(time.time())
+        if (not isinstance(title, str) or not 1 <= len(title) <= 80 or
+                re.search(r'[\\/:<>\x00-\x1f]', title)):
+            raise ValueError('Choose a short label, not a path')
+        folder = self._staging()
+        path = folder / f'{owner[:32]}-{transfer}'
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            db.execute('DELETE FROM incoming WHERE updated<?', (now - 600,))
-            previous = db.execute('SELECT data FROM incoming WHERE owner=? AND transfer=?',
-                                  (owner, transfer)).fetchone()
-            raw = previous[0] if previous else b''
-            if offset != len(raw) or offset + len(part) > MAX_FILE:
+            db.execute('BEGIN IMMEDIATE')  # One writer per archive, across backends.
+            size = path.stat().st_size if path.exists() else 0
+            if offset != size or offset + len(part) > MAX_FILE:
                 raise ValueError('Unexpected offset or oversized preview')
-            raw += part
+            if sum(p.stat().st_size for p in folder.iterdir()) + len(part) > 2 * MAX_FILE:
+                raise ValueError('Too many transfers')
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'ab') as out:
+                out.write(part)
             if not final:
-                used = db.execute('SELECT coalesce(sum(length(data)),0) FROM incoming').fetchone()[0]
-                if used + len(part) > 32 * 1024**2:
-                    raise ValueError('Too many transfers')
-                db.execute('INSERT OR REPLACE INTO incoming VALUES(?,?,?,?)', (owner, transfer, now, raw))
-                return {'offset': len(raw)}
-            db.execute('DELETE FROM incoming WHERE owner=? AND transfer=?', (owner, transfer))
-        return self.import_media(sid, title, suffix, raw, batch)
+                return {'offset': size + len(part)}
+            done = path.rename(folder / secrets.token_hex(16))
+        try:
+            with done.open('rb') as source:
+                before = os.fstat(source.fileno())
+                mime = check_signature(suffix, source.read(128))
+                with self._hold(mime, source.fileno(), before) as clip:
+                    return self._record(sid, title, '', clip, 'history', batch)
+        finally:
+            done.unlink(missing_ok=True)
 
     def publish(self, sid, name, title, caption='', revises=None):
-        return self._record(sid, title, caption, *read_media(self.inbox(sid), name), revises=revises)
+        with open_media(self.inbox(sid), name) as (mime, fd, before), self._hold(mime, fd, before) as clip:
+            return self._record(sid, title, caption, clip, revises=revises)
 
-    def _record(self, sid, title, caption, mime, raw, origin='shared', batch='', imported=None, revises=None,
+    def _record(self, sid, title, caption, clip, origin='shared', batch='', imported=None, revises=None,
                 *, series_key=None, expected_owner=None, checked_at=None):
         title = clean(title, 80)
         if not title:
             raise ValueError('Give this preview a short title')
-        digest = hashlib.sha256(raw).hexdigest()
-        visual = signature(mime, raw)
+        mime, digest = clip.mime, clip.digest
+        visual = signature(mime, clip.path)
         series = fingerprint(json.dumps([fingerprint(sid), series_key or title.casefold(), mime.split('/')[0]]))
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -424,19 +580,22 @@ class Feed:
                 return {'id': last['id'], 'version': last['version']}
             # A handoff is not a new preview. A deliberate return to an earlier
             # version of an existing series, on the other hand, is a change.
-            if not last or origin == 'render':
+            if not last or origin in ('render', 'posted'):
                 duplicate = db.execute('SELECT id,version FROM shots WHERE owner=? AND digest=? '
                                        'ORDER BY seq DESC LIMIT 1', (owner, digest)).fetchone()
                 if duplicate:
                     return dict(duplicate)
-            used = db.execute('SELECT coalesce(sum(length(data)),0) FROM shots').fetchone()[0]
-            if used + len(raw) > MAX_TOTAL:
-                raise StorageFull('Dailies storage full; archive the feed before adding more')
+            # Identical bytes are stored once, whichever chat saved them first.
+            if not db.execute('SELECT 1 FROM files WHERE digest=?', (digest,)).fetchone():
+                if self._used(db) + clip.size > MAX_TOTAL:
+                    raise StorageFull('Dailies storage is full on this machine. Tell the user; do not retry')
+                os.replace(clip.path, self._private('media') / digest)
+                db.execute('INSERT INTO files VALUES(?,?)', (digest, clip.size))
             version = last['version'] + 1 if last else 1
             key = secrets.token_hex(12)
             db.execute('INSERT INTO shots VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)', (
                 key, owner, series, version, agent, model, title, clean(caption, 240), mime,
-                int(checked_at or time.time()), digest, raw))
+                int(checked_at or time.time()), digest, None))
             db.execute('INSERT INTO detail VALUES(?,?,?,?,?)',
                        (key, fingerprint(sid), origin, visual, clean(batch, 64)))
             if before:
@@ -453,15 +612,102 @@ class Feed:
             if not isinstance(value, str) or Path(value).parent != self.home / folder:
                 continue
             try:
-                mime, raw = _cache_read(self.home / 'cache', Path(value), start, end)
+                with (open_pinned(self.home / 'cache', Path(value), window=(start, end)) as (mime, fd, before),
+                      self._hold(mime, fd, before) as clip):
+                    if clip.kind == kind:
+                        self._record(sid, f'{kind.title()} · {clip.digest[:8]}', '', clip, 'automatic',
+                                     expected_owner=owner, checked_at=end)
+            except StorageFull:
+                raise
             except (OSError, ValueError):
                 continue
-            if mime.split('/')[0] == kind:
-                title = kind.title() + ' · ' + hashlib.sha256(raw).hexdigest()[:8]
-                self._record(sid, title, '', mime, raw, 'automatic', expected_owner=owner, checked_at=end)
+
+    def _history(self):
+        """Open the chat history read-only, or return None."""
+        state = self.home / 'state.db'
+        if state.is_symlink() or not state.is_file():
+            return None
+        source = sqlite3.connect(state.as_uri() + '?mode=ro', uri=True, timeout=.2)
+        source.execute('PRAGMA query_only=ON')
+        source.execute('PRAGMA trusted_schema=OFF')
+        return source
+
+    def _keep_posts(self, sid, owner, when, batch, text):
+        for path in posted_files(text):
+            try:
+                with (open_pinned(Path('/'), path, posted=when) as (mime, fd, before),
+                      self._hold(mime, fd, before) as clip):
+                    series = path.parent / re.sub(r'(?i)[_. -]v\d+$', '', path.stem)
+                    self._record(sid, label_for(path, clip.kind, clip.digest), '', clip, 'posted',
+                                 batch=batch, series_key=fingerprint(str(series)[-1024:]),
+                                 expected_owner=owner, checked_at=when)
+            except StorageFull:
+                raise
+            except (OSError, ValueError):
+                # Deleted, replaced, linked or unsupported since. Never guess at a substitute.
+                continue
+
+    def _posts(self, sid, owner, seconds):
+        """Collect what the main agent handed to the user, oldest first. True if more remain."""
+        from contextlib import closing
+        source = self._history()
+        if source is None:
+            return False
+        with self.db() as db:
+            row = db.execute("SELECT position FROM progress WHERE owner=? AND producer='posts'", (owner,)).fetchone()
+        position = row[0] if row else 0
+        with closing(source):
+            kind = source.execute('SELECT source FROM sessions WHERE id=?', (sid,)).fetchone()
+            if not kind or kind[0] == 'subagent':
+                return False
+            top = source.execute('SELECT max(id) FROM messages WHERE session_id=?', (sid,)).fetchone()[0] or 0
+            rows = source.execute("""SELECT id, timestamp, content FROM messages
+                WHERE session_id=? AND id>? AND id<=? AND role='assistant' AND instr(content,'MEDIA:')>0
+                ORDER BY id LIMIT 17""", (sid, position, top)).fetchall()
+        stop = time.monotonic() + seconds
+        done = 0
+        for index, when, text in rows[:16]:
+            if done and time.monotonic() > stop:
+                break
+            self._keep_posts(sid, owner, when, fingerprint(f'post:{owner}:{index}'), text)
+            done += 1
+            self._advance(owner, index)
+        if done < len(rows):
+            return True
+        if top > position:
+            self._advance(owner, top)
+        return False
+
+    def _advance(self, owner, position):
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO progress VALUES (?,'posts',?)", (owner, position))
+
+    def _is_root(self, owner):
+        with self.db() as db:
+            row = db.execute('SELECT parent FROM agents WHERE sid=?', (owner,)).fetchone()
+        return bool(row) and not row[0]
+
+    def _live_posts(self, sid, reply=''):
+        """Keep posts as they happen, before a later export overwrites the file."""
+        import fcntl
+        owner = fingerprint(sid)
+        if not self._is_root(owner):
+            return
+        with _discovery_lock(self.root) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # An open pane is already collecting this history.
+            else:
+                try:
+                    self._posts(sid, owner, 2)
+                except sqlite3.Error:
+                    pass
+        if reply:
+            self._keep_posts(sid, owner, time.time(), fingerprint(f'reply:{owner}:{time.time()}'), reply)
 
     def sync(self, sid):
-        """Replay structured tool receipts, never transcript links or shell output.
+        """Replay posted files and structured tool receipts, never other links or shell output.
 
         Only called by a local review pane. Read short pages off the agent path;
         close the history database before opening any media or decoding an image.
@@ -469,23 +715,25 @@ class Feed:
         import fcntl
         from contextlib import closing
         owner = fingerprint(sid)
-        state = self.home / 'state.db'
-        if state.is_symlink() or not state.is_file():
+        source = self._history()
+        if source is None:
             return {'more': False, 'unavailable': True}
+        source.close()
         with _discovery_lock(self.root) as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {'more': True}
+            if not self._is_root(owner):
+                return {'more': False}
+            try:
+                posts = self._posts(sid, owner, 5)
+            except StorageFull:
+                return {'full': True, 'more': False}
             with self.db() as db:
-                root = db.execute('SELECT parent FROM agents WHERE sid=?', (owner,)).fetchone()
-                if not root or root[0]:
-                    return {'more': False}
                 positions = dict(db.execute('SELECT producer, position FROM progress WHERE owner=?', (owner,)))
                 family = dict(db.execute("SELECT sid,parent FROM agents WHERE parent != ''"))
-            with closing(sqlite3.connect(state.as_uri() + '?mode=ro', uri=True, timeout=.2)) as source:
-                source.execute('PRAGMA query_only=ON')
-                source.execute('PRAGMA trusted_schema=OFF')
+            with closing(self._history()) as source:
                 todo = [(sid, owner)]
                 events = []
                 seen = set()
@@ -498,7 +746,7 @@ class Feed:
                         child_key = fingerprint(child)
                         if family.get(child_key) == key:
                             todo.append((child, child_key))
-                    # No chat text. Require the exact assistant call in the same
+                    # No chat text here. Require the exact assistant call in the same
                     # producer's preceding tool batch, not a quoted path or basename.
                     rows = source.execute("""
                         SELECT m.id, s.started_at, m.timestamp, m.tool_call_id, m.tool_name,
@@ -525,10 +773,12 @@ class Feed:
                         self._recover_output(actor, owner, tool, result, start, end)
                     elif candidate:
                         path, title, series = candidate
-                        _, raw = _cache_read(self.home / 'cache', path, start, end)
-                        self._record(actor, title, '', *_small_copy(raw), 'render',
-                                     batch=fingerprint(f'{key}:{int(end)//900}'),
-                                     series_key=fingerprint(series), expected_owner=owner, checked_at=end)
+                        with open_pinned(self.home / 'cache', path, window=(start, end)) as opened:
+                            small = _small_copy(read_still(opened))
+                        with self._hold(*small) as clip:
+                            self._record(actor, title, '', clip, 'render',
+                                         batch=fingerprint(f'{key}:{int(end)//900}'),
+                                         series_key=fingerprint(series), expected_owner=owner, checked_at=end)
                 except StorageFull:
                     return {'full': True, 'more': False}
                 except (ValueError, OSError, TypeError, RecursionError):
@@ -539,7 +789,7 @@ class Feed:
                 with self.db() as db:
                     db.executemany('INSERT OR REPLACE INTO progress VALUES (?,?,?)',
                                    [(owner, key, pos) for key, pos in positions.items()])
-            return {'more': len(events) > 16}
+            return {'more': posts or len(events) > 16}
 
     def listing(self, sid, before=0):
         with self.db() as db:
@@ -549,10 +799,8 @@ class Feed:
             ''', (fingerprint(sid), before, before))]
 
     def media(self, sid, key):
-        with self.db() as db:
-            row = db.execute('SELECT mime,data FROM shots WHERE owner=? AND id=?',
-                             (fingerprint(sid), key)).fetchone()
-            return tuple(row) if row else None
+        found = self.chunk(sid, key, 0, None)
+        return found[:2] if found else None
 
     def head(self, sid):
         with self.db() as db:
@@ -579,6 +827,7 @@ class Feed:
             rows = db.execute('''
                 SELECT seq, s.id, series, version, agent, model, title, caption, mime,
                        created, producer, origin, visual, batch,
+                       coalesce(length(s.data), (SELECT size FROM files f WHERE f.digest=s.digest)) AS size,
                        (SELECT before_id FROM revisions WHERE id=s.id) AS before_id
                 FROM shots s LEFT JOIN detail d ON d.id=s.id
                 WHERE owner=? AND seq>? AND seq<=? ORDER BY seq DESC
@@ -596,7 +845,7 @@ class Feed:
                 seen_series.add(group)
                 item = dict(row)
                 visual = item.pop('visual')
-                if highlights and visual and group not in preferred and item['origin'] != 'shared':
+                if highlights and visual and group not in preferred and not chosen(item):
                     recent = prints.setdefault(item['producer'], [])
                     if any(similar(visual, prior) for prior in recent):
                         hidden += 1
@@ -605,6 +854,9 @@ class Feed:
                     del recent[12:]
                 groups[group] = item
         cards = list(groups.values())
+        # Recovered work is stored late but was made earlier. Sort by when it was made.
+        if not series:
+            cards.sort(key=newest)
         if highlights:
             # Keep each export contact sheet together. Pin editorial choices ahead of
             # automatic output, then round-robin producers so one burst can't dominate.
@@ -623,20 +875,65 @@ class Feed:
                 bucket = by_actor.setdefault(item['producer'] or item['agent'], [])
                 bucket.append(item)
             for bucket in by_actor.values():
-                bucket.sort(key=lambda i: (i['series'] not in preferred, i['origin'] != 'shared', not i['caption'], -i['seq']))
+                bucket.sort(key=lambda i: (i['series'] not in preferred, not chosen(i), not i['caption'], *newest(i)))
             order = {item['id']: index for bucket in by_actor.values()
                      for index, item in enumerate(bucket)}
-            cards.sort(key=lambda i: (order[i['id']], i['series'] not in preferred, i['origin'] != 'shared', -i['seq']))
+            cards.sort(key=lambda i: (order[i['id']], i['series'] not in preferred, not chosen(i), *newest(i)))
         return {'head': head, 'total': len(cards), 'revisions': revisions,
                 'creators': len(actors), 'similar': hidden, 'items': cards[offset:offset+24]}
 
     def chunk(self, sid, key, offset, size=384 * 1024):
-        if offset < 0 or offset > MAX_FILE or not 1 <= size <= 384 * 1024:
+        """A slice for the pane; size None reads the whole preview."""
+        if offset < 0 or offset > MAX_FILE or size is not None and not 1 <= size <= MAX_CHUNK:
             raise ValueError('Invalid range')
+        size = MAX_FILE if size is None else size
         with self.db() as db:
-            row = db.execute('SELECT mime,substr(data,?,?),length(data) FROM shots WHERE owner=? AND id=?',
-                             (offset+1, size, fingerprint(sid), key)).fetchone()
-            return tuple(row) if row else None
+            row = db.execute('SELECT mime,digest,length(data),substr(data,?,?) FROM shots WHERE owner=? AND id=?',
+                             (offset + 1, size, fingerprint(sid), key)).fetchone()
+        if not row:
+            return None
+        mime, digest, saved, part = row
+        if saved is not None:
+            return mime, part, saved
+        try:
+            fd = self._open_saved(digest)
+        except OSError:
+            return None
+        try:
+            total = os.fstat(fd).st_size
+            return mime, os.pread(fd, min(size, max(0, total - offset)), offset), total
+        finally:
+            os.close(fd)
+
+    def poster(self, sid, key):
+        """One still for a clip too large to load unasked. Needs ffmpeg; None without it."""
+        tool = shutil.which('ffmpeg')
+        with self.db() as db:
+            row = db.execute('SELECT mime,digest FROM shots WHERE owner=? AND id=? AND data IS NULL',
+                             (fingerprint(sid), key)).fetchone()
+        if not tool or not row or not row['mime'].startswith('video/'):
+            return None
+        source = self.root / 'media' / row['digest']
+        saved = self._private('stills') / (row['digest'] + '.jpg')
+        with _STILLS:
+            if not saved.exists():
+                draft = self._staging() / (secrets.token_hex(16) + '.jpg')
+                # Name the container, so a crafted file cannot pose as a playlist.
+                shape = 'mov' if row['mime'] == 'video/mp4' else 'matroska'
+                try:
+                    subprocess.run(
+                        [tool, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', shape,
+                         '-i', str(source), '-an', '-vf', "thumbnail=48,scale='min(960,iw)':-2",
+                         '-frames:v', '1', '-f', 'image2', '-c:v', 'mjpeg', '-y', str(draft)],
+                        check=True, timeout=20, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if draft.stat().st_size:
+                        os.replace(draft, saved)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                finally:
+                    draft.unlink(missing_ok=True)
+            return saved.read_bytes() if saved.exists() else None
 
     def _reference(self, db, sid, key):
         if not isinstance(key, str) or not re.fullmatch(r'[a-f0-9]{10}(?:[a-f0-9]{14})?', key):
@@ -687,22 +984,30 @@ class Feed:
     def resolve(self, sid, key):
         with self.db() as db:
             row, target = self._reference(db, sid, key)
-            raw = db.execute('SELECT data FROM shots WHERE id=?', (row['id'],)).fetchone()[0]
+            digest, raw = db.execute('SELECT digest,data FROM shots WHERE id=?', (row['id'],)).fetchone()
         mime = row['mime']
         suffix = next(k for k, v in TYPES.items() if v == mime)
         path = self.inbox(sid) / (secrets.token_hex(12) + suffix)
         with path.open('xb') as f:
-            f.write(raw)
+            if raw is not None:
+                f.write(raw)
+            else:
+                source = self._open_saved(digest)
+                try:
+                    copy_file(source, f.fileno(), os.fstat(source).st_size)
+                finally:
+                    os.close(source)
         result = {'path': str(path), 'mime': mime, 'title': row['title'],
                   'version': row['version'], 'model': row['model'], 'creator': row['agent']}
         if target:
             result['subagent_id'] = target
         return result
 
-    def observe(self, tool, result, sid):
+    def observe(self, tool, result, sid, reply=''):
         if not sid:
             return
         self.collect(sid)
+        self._live_posts(sid, reply)
         spec = OUTPUTS.get(tool)
         if not spec:
             return
@@ -728,10 +1033,10 @@ class Feed:
             if path.parent != allowed or allowed.resolve() != allowed:
                 continue
             try:
-                mime, raw = read_media(allowed, path.name)
+                with open_media(allowed, path.name) as (mime, fd, before), self._hold(mime, fd, before) as clip:
+                    if clip.kind == kind:
+                        self._record(sid, f'{kind.title()} · {clip.digest[:8]}', '', clip, 'automatic', batch)
+            except StorageFull:
+                raise
             except (ValueError, OSError):
                 continue
-            if mime.split('/')[0] != kind:
-                continue
-            title = kind.title() + ' · ' + hashlib.sha256(raw).hexdigest()[:8]
-            self._record(sid, title, '', mime, raw, 'automatic', batch)

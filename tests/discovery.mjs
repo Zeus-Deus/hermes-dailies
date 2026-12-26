@@ -19,9 +19,9 @@ test("opening a local feed discovers work without contacting the agent", async (
   const ctx = {rest:async (path,options) => {calls.push([path,options]);return {head:3,more:true}}};
   assert.equal((await readHead(ctx,scope)).head,3);
   assert.deepEqual(calls,[["/sync",{method:"POST",body:{session:"root"}}]]);
-  assert.equal((await readHead(ctx,{...scope,connection:"remote"})).path,"head");
+  assert.equal((await readHead(ctx,{...scope,connection:"remote"})).head,3);
   await assert.rejects(readHead(ctx,{...scope,active:false}));
-  assert.equal(calls.length,1);
+  assert.equal(calls.length,2,"a chat on another machine collects its own work too");
   const failed = await readHead({rest:async()=>{throw Error()}},scope);
   assert.ok(failed.unavailable);
   assert.equal(failed.head,1);
@@ -55,6 +55,6 @@ test("following new work keeps the same view mounted, never a different filter",
 });
 test("helpers are not shadowed inside the feed component", () => {
   const body = file.slice(file.indexOf("function Feed("), file.indexOf("function Pane("));
-  for (const name of ["freshest", "sameView", "viewed", "kept"])
+  for (const name of ["freshest", "sameView", "viewed", "kept", "around", "call", "current", "decode", "useBytes", "reachable"])
     assert.doesNotMatch(body, new RegExp(`[\\[,]\\s*${name}\\s*[,\\]]|\\b(?:const|let|var)\\s+${name}\\b`), name);
 });

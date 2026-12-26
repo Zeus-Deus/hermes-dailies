@@ -69,12 +69,12 @@ def register(ctx):
                 return {'context': 'For sharing work in Dailies use dailies_preview. '
                         'Ask delegated artists to share their own meaningful checkpoints there.'}
 
-    def on_finish(session_id='', **kwargs):
-        on_result('turn_end', None, session_id)
+    def on_finish(session_id='', assistant_response='', **kwargs):
+        on_result('turn_end', None, session_id, assistant_response)
 
-    def on_result(tool_name, result, session_id='', **kwargs):
+    def on_result(tool_name, result, session_id='', reply='', **kwargs):
         try:
-            store.observe(tool_name, result, session_id)
+            store.observe(tool_name, result, session_id, reply)
         except (OSError, ValueError, sqlite3.Error):
             log.warning('Dailies skipped an unavailable or unsupported preview')
 

@@ -24,7 +24,8 @@ def listing(session: str = Query(min_length=1, max_length=1024), before: int = Q
 
 @router.get('/head')
 def head(session: str = Query(min_length=1, max_length=1024)):
-    return {'head': feed.Feed(get_hermes_home()).head(session)}
+    store = feed.Feed(get_hermes_home())
+    return {'head': store.head(session), **store.status()}
 
 
 class SyncRequest(BaseModel):
@@ -36,7 +37,7 @@ class SyncRequest(BaseModel):
 def sync(item: SyncRequest):
     store = feed.Feed(get_hermes_home())
     status = store.sync(item.session)
-    return {'head': store.head(item.session), **status}
+    return {'head': store.head(item.session), **store.status(), **status}
 
 
 @router.get('/review')
@@ -58,12 +59,23 @@ def review(session: str = Query(min_length=1, max_length=1024),
 @router.get('/media')
 def media(session: str = Query(min_length=1, max_length=1024),
           key: str = Query(pattern='^[0-9a-f]{24}$'),
-          offset: int = Query(0, ge=0, le=feed.MAX_FILE)):
-    item = feed.Feed(get_hermes_home()).chunk(session, key, offset)
+          offset: int = Query(0, ge=0, le=feed.MAX_FILE),
+          size: int = Query(384 * 1024, ge=1, le=feed.MAX_CHUNK)):
+    item = feed.Feed(get_hermes_home()).chunk(session, key, offset, size)
     if not item:
         raise HTTPException(404, 'Preview unavailable')
     mime, raw, size = item
     return {'mime': mime, 'size': size, 'base64': base64.b64encode(raw).decode('ascii')}
+
+
+@router.get('/poster')
+def poster(session: str = Query(min_length=1, max_length=1024),
+           key: str = Query(pattern='^[0-9a-f]{24}$')):
+    raw = feed.Feed(get_hermes_home()).poster(session, key)
+    if not raw:
+        raise HTTPException(404, 'No still for this preview')
+    return {'mime': 'image/jpeg', 'base64': base64.b64encode(raw).decode('ascii')}
+
 
 class Selection(BaseModel):
     """Local picker bytes only; the API has no path or URL reader."""

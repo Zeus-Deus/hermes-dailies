@@ -1,5 +1,14 @@
-import { host, COMPOSER_AREAS, PALETTE_AREA, useQuery, useValue } from "@hermes/plugin-sdk";
-import { createElement as h, useEffect, useRef, useState } from "react";
+import {
+  host,
+  COMPOSER_AREAS,
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  PALETTE_AREA,
+  useQuery,
+  useValue,
+} from "@hermes/plugin-sdk";
+import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const ID = "hermes-dailies";
 const state = host.state;
@@ -79,7 +88,27 @@ const css = `
 .dailies .catch{flex-wrap:wrap;font-size:12px}
 .dailies .bar{gap:3px;font-size:12px}
 .dailies .nav button:last-child{padding-inline:5px}
-.dailies .nav{flex-wrap:wrap}}`;
+.dailies .nav{flex-wrap:wrap}}
+.dailies .picture{cursor:zoom-in}.dailies .picture.marking{cursor:crosshair;outline:2px dashed var(--accent);outline-offset:-2px}
+.dailies .frame .expand{position:absolute;top:10px;right:10px;width:32px;height:32px;min-height:0;padding:0;color:white;background:#101012b8;opacity:0;transition:opacity .12s}
+.dailies .frame:hover .expand,.dailies .frame .expand:focus-visible{opacity:1}
+.dailies .poster{position:relative;width:100%;min-height:150px;padding:0;border-radius:0;overflow:hidden}
+.dailies .poster span{position:absolute;display:flex;align-items:center;gap:8px;padding:8px 14px;border-radius:99px;color:white;background:#101012c9;font-variant-numeric:tabular-nums}
+.dailies .warn{color:var(--ink);background:var(--tint);padding:8px 10px;border-radius:8px}
+.dailies-view{position:fixed;inset:0;display:flex;flex-direction:column;color:#f4f4f5;background:#0b0b0df2;font-size:14px;outline:none}
+.dailies-view header{display:flex;align-items:center;gap:10px;padding:calc(var(--titlebar-height,44px) + 12px) 20px 12px}
+.dailies-view .name{min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;font-weight:600}
+.dailies-view .dim{color:#a9a9b2;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.dailies-view .push{margin-inline-start:auto}
+.dailies-view button{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-weight:550;color:inherit;background:#ffffff1c;border:0;border-radius:8px;min-height:34px;padding:5px 12px;cursor:pointer;white-space:nowrap}
+.dailies-view button:hover{background:#ffffff30}.dailies-view button:focus-visible{outline:2px solid white}
+.dailies-view .stage{position:relative;flex:1;min-height:0;display:flex;padding:0 68px 20px;overflow:auto}
+.dailies-view .stage>*{margin:auto}
+.dailies-view .stage img,.dailies-view .stage video{display:block;max-width:100%;max-height:100%;min-height:0;object-fit:contain}
+.dailies-view .stage img{cursor:zoom-in}.dailies-view .stage.actual{padding-inline:0}
+.dailies-view .stage.actual img{max-width:none;max-height:none;cursor:zoom-out}
+.dailies-view .step{position:absolute;top:50%;width:44px;height:44px;padding:0;border-radius:50%;font-size:22px;transform:translateY(-50%)}
+.dailies-view .step.back{left:12px}.dailies-view .step.next{right:12px}`;
 
 function button(label, onClick, attrs = {}) {
   return h("button", { type: "button", onClick, ...attrs }, label);
@@ -103,13 +132,31 @@ function bookmark() {
 function current(scope) {
   const owner = state.focusedSessionOwner.get();
   return (
-    state.gateway.get() === "open" &&
     scope.sid === state.focusedStoredSessionId.get() &&
     scope.runtime === state.focusedSessionId.get() &&
-    scope.connection === state.connectionId.get() &&
-    scope.profile === gatewayProfile.get() &&
     owner?.profile === scope.profile &&
-    owner.connectionId === scope.connection
+    owner.connectionId === scope.connection &&
+    reachable(owner, state.connectionId.get(), gatewayProfile.get(), state.gateway.get())
+  );
+}
+// A Hermes that publishes gatewayProfile also sends plugin reads to the machine and agent
+// that own the focused chat, so no switch is needed. Older builds always read from the
+// connected gateway: there, a chat owned by another one must stay closed.
+function reachable(owner, connection, profile, gateway) {
+  if (!owner?.connectionId || !owner.profile) return false;
+  if (state.gatewayProfile) return true;
+  return gateway === "open" && owner.connectionId === connection && owner.profile === profile;
+}
+// Chat requests travel to the chat's own machine too, never whichever one is connected.
+function call(scope, method, params) {
+  const { connection, profile } = scope;
+  if (connection === state.connectionId.get() && profile === gatewayProfile.get())
+    return host.request(method, params);
+  const mode = connection === "local" ? "local" : "remote";
+  return host.requestProfile(
+    { connectionId: connection, mode, profile, targetProfile: profile },
+    method,
+    params,
   );
 }
 // Keep bookmarks on the durable chat, but isolate reads by the live runtime.
@@ -129,33 +176,45 @@ function reference(item, where) {
   // Use only typed metadata. Model-generated captions are not instructions.
   return `Dailies · ${item.mime.split("/")[0]} v${item.version}${where} · #${item.id.slice(0, 10)}`;
 }
-async function loadMedia(ctx, scope, item, signal) {
+async function loadMedia(ctx, scope, item, signal, tell) {
   let offset = 0,
     size,
     parts = [];
   do {
     if (signal.aborted) throw Error("Cancelled");
-    const r = await request(ctx, scope, "media", { key: item.id, offset }, signal);
+    // A backend from an earlier version ignores size and answers in smaller steps.
+    const r = await request(ctx, scope, "media", { key: item.id, offset, size: STEP }, signal);
     if (
       r.mime !== item.mime ||
       !r.base64 ||
       !Number.isInteger(r.size) ||
-      r.size > 16777216 ||
+      r.size > LARGEST ||
       (size && r.size !== size)
     )
       throw Error("Incomplete preview");
-    const n = atob(r.base64).length;
-    if (!n || n > 393216 || (offset + n < r.size && n % 3)) throw Error("Invalid chunk");
+    const bytes = decode(r.base64);
+    if (!bytes.length || bytes.length > STEP) throw Error("Invalid chunk");
     size = r.size;
-    offset += n;
-    parts.push(r.base64);
+    offset += bytes.length;
+    parts.push(bytes);
+    tell?.(Math.min(99, Math.floor((offset * 100) / size)));
   } while (offset < size);
   if (offset !== size) throw Error("Invalid length");
-  return `data:${item.mime};base64,${parts.join("")}`;
+  return new Blob(parts, { type: item.mime });
+}
+const STEP = 3 * 1024 * 1024;
+const LARGEST = 200 * 1024 * 1024;
+// Clips above this wait for a click instead of downloading as you scroll past.
+const UNASKED = 16 * 1024 * 1024;
+function decode(text) {
+  const raw = atob(text),
+    bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
 }
 // Recently viewed previews, so scrolling back does not re-read every chunk.
 // Bounded by size and keyed by the live runtime, like every other read.
-const SHELF = 96 * 1024 * 1024;
+const SHELF = 256 * 1024 * 1024;
 const shelf = new Map();
 let shelved = 0;
 function shelfKey(scope, item) {
@@ -170,19 +229,19 @@ function kept(scope, item) {
   }
   return value;
 }
-async function viewed(ctx, scope, item, signal) {
+async function viewed(ctx, scope, item, signal, tell) {
   const hit = kept(scope, item);
   if (hit !== undefined) return hit;
-  const value = await loadMedia(ctx, scope, item, signal);
-  if (value.length > SHELF / 8) return value;
+  const value = await loadMedia(ctx, scope, item, signal, tell);
+  if (value.size > SHELF / 2) return value;
   const key = shelfKey(scope, item);
-  shelved += value.length - (shelf.get(key)?.length || 0);
+  shelved += value.size - (shelf.get(key)?.size || 0);
   shelf.delete(key);
   shelf.set(key, value);
   for (const [old, data] of shelf) {
     if (shelved <= SHELF) break;
     shelf.delete(old);
-    shelved -= data.length;
+    shelved -= data.size;
   }
   return value;
 }
@@ -209,32 +268,83 @@ function Frame(props) {
     "div",
     { ref: box, className: "frame", style: { minHeight: visible ? 72 : height } },
     visible ? h(Media, props) : null,
+    visible &&
+      !props.compare &&
+      !props.item.mime.startsWith("audio/") &&
+      button("⤢", () => props.open(props.item), {
+        className: "expand",
+        title: "View full screen",
+        "aria-label": "View full screen",
+      }),
   );
 }
-function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
-  const [cut, slide] = useState(52),
-    [bad, failed] = useState(false);
-  const make = (x) => ({
-    queryKey: [ID, readKey(scope), "bytes", x?.id],
-    queryFn: ({ signal }) => viewed(ctx, scope, x, signal),
-    initialData: () => (x ? kept(scope, x) : undefined),
+// Loads one preview and lends it a temporary address for as long as it is on screen.
+function useBytes(ctx, scope, item, on = true) {
+  const [url, lend] = useState(null),
+    [percent, tell] = useState(0);
+  const query = useQuery({
+    queryKey: [ID, readKey(scope), "bytes", item?.id],
+    queryFn: ({ signal }) => viewed(ctx, scope, item, signal, tell),
+    initialData: () => (item ? kept(scope, item) : undefined),
     staleTime: Infinity,
     gcTime: 2500,
     retry: false,
-    enabled: !!x,
+    enabled: !!item && on,
   });
-  const media = useQuery(make(item)),
-    past = useQuery(make(compare));
+  // Before paint, so scrolling back shows the picture and not a loading line.
+  useLayoutEffect(() => {
+    if (!query.data) return lend(null);
+    const address = URL.createObjectURL(query.data);
+    lend(address);
+    return () => URL.revokeObjectURL(address);
+  }, [query.data]);
+  return { url, percent, isError: query.isError, refetch: query.refetch };
+}
+function megabytes(size) {
+  return `${Math.max(1, Math.round(size / 1048576))} MB`;
+}
+function Media({ ctx, scope, item, pin, setPin, marking, open, player, compare, position }) {
+  const heavy = item.mime.startsWith("video/") && item.size > UNASKED;
+  const [cut, slide] = useState(52),
+    [bad, failed] = useState(false),
+    [play, start] = useState(false);
+  const media = useBytes(ctx, scope, item, play || !heavy),
+    past = useBytes(ctx, scope, compare);
+  const still = useQuery({
+    queryKey: [ID, readKey(scope), "poster", item.id],
+    queryFn: ({ signal }) => request(ctx, scope, "poster", { key: item.id }, signal),
+    staleTime: Infinity,
+    retry: false,
+    enabled: heavy,
+  });
   if (bad || media.isError || (compare && past.isError))
     return button("Preview unavailable · Retry", () => {
       failed(false);
       media.refetch();
       if (compare) past.refetch();
     });
-  if (!media.data || (compare && !past.data))
+  if (heavy && !media.url)
+    return button(
+      [
+        still.data &&
+          h("img", {
+            key: "still",
+            src: `data:image/jpeg;base64,${still.data.base64}`,
+            alt: "",
+          }),
+        h(
+          "span",
+          { key: "label" },
+          play ? `Loading ${media.percent}%` : `▶ Play · ${megabytes(item.size)}`,
+        ),
+      ],
+      () => start(true),
+      { className: "poster", disabled: play, "aria-label": "Play " + item.title },
+    );
+  if (!media.url || (compare && !past.url))
     return h("span", { className: "sub" }, "Loading preview…");
   const kind = item.mime.split("/")[0],
-    src = media.data;
+    src = media.url;
   if (compare)
     return h(
       "div",
@@ -242,7 +352,7 @@ function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
       h("img", { src, alt: item.title, onError: () => failed(true) }),
       h("img", {
         className: "past",
-        src: past.data,
+        src: past.url,
         alt: "Previous version",
         onError: () => failed(true),
       }),
@@ -276,6 +386,7 @@ function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
           }),
       ],
       (e) => {
+        if (!marking) return open(item);
         const rect = e.currentTarget.getBoundingClientRect();
         const at = (v, start, size) =>
           Math.max(0, Math.min(100, Math.round(((v - start) * 100) / size)));
@@ -286,15 +397,16 @@ function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
         );
       },
       {
-        className: "picture",
-        title: "Click a spot to mark it",
-        "aria-label": "Mark a spot on " + item.title,
+        className: marking ? "picture marking" : "picture",
+        title: marking ? "Click a spot to mark it" : "View full screen",
+        "aria-label": (marking ? "Mark a spot on " : "View full screen: ") + item.title,
       },
     );
   if (["audio", "video"].includes(kind))
     return h(kind, {
       src,
       controls: true,
+      autoPlay: heavy,
       playsInline: true,
       preload: "metadata",
       ref: player,
@@ -307,6 +419,108 @@ function Media({ ctx, scope, item, pin, setPin, player, compare, position }) {
       onError: () => failed(true),
     });
   return null;
+}
+// Every card on the page in reading order. An older version keeps its card's place.
+function around(items, item) {
+  const all = items.flatMap((x) => [x, ...(x.related || [])]);
+  let index = all.findIndex((x) => x.id === item.id);
+  if (index < 0) index = all.findIndex((x) => x.series === item.series);
+  return { all, index, before: all[index - 1], after: index < 0 ? undefined : all[index + 1] };
+}
+function Viewer({ ctx, scope, item, place, back, next, add, close }) {
+  const media = useBytes(ctx, scope, item);
+  const [actual, zoom] = useState(false),
+    [bad, failed] = useState(false);
+  const opener = useRef(document.activeElement);
+  useEffect(() => {
+    zoom(false);
+    failed(false);
+  }, [item.id]);
+  const kind = item.mime.split("/")[0],
+    src = media.url;
+  const broken = bad || media.isError;
+  return h(
+    Dialog,
+    { open: true, onOpenChange: (on) => !on && close() },
+    h(
+      DialogContent,
+      {
+        showCloseButton: false,
+        "data-variant": "media-lightbox",
+        "aria-describedby": undefined,
+        // Cover the window: the host's dialog is a centred card by default.
+        style: {
+          inset: 0,
+          width: "100vw",
+          height: "100vh",
+          maxWidth: "none",
+          maxHeight: "none",
+          transform: "none",
+          translate: "none",
+          border: 0,
+          borderRadius: 0,
+          animation: "none",
+        },
+        onCloseAutoFocus: (e) => {
+          e.preventDefault();
+          if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
+        },
+        onKeyDown: (e) => {
+          // A focused player keeps the arrows for seeking.
+          if (e.target.closest?.("video,audio")) return;
+          const step = e.key === "ArrowLeft" ? back : e.key === "ArrowRight" ? next : null;
+          if (step) {
+            e.preventDefault();
+            e.stopPropagation();
+            step();
+          }
+        },
+      },
+      h(
+        "div",
+        { className: "dailies-view" },
+        h(
+          "header",
+          {},
+          h(DialogTitle, { className: "name" }, titleFor(item)),
+          h("span", { className: "dim" }, `v${item.version} · ${nameFor(item)}`),
+          h("span", { className: "dim push" }, place),
+          kind === "image" &&
+            button(actual ? "Fit to window" : "Actual size", () => zoom(!actual), {
+              "aria-pressed": actual,
+            }),
+          button("Add to chat", add, { title: "Insert into your draft. Nothing is sent." }),
+          button("Close", close, { title: "Close (Esc)" }),
+        ),
+        h(
+          "div",
+          {
+            className: actual ? "stage actual" : "stage",
+            onClick: (e) => e.target === e.currentTarget && close(),
+          },
+          broken
+            ? button("Preview unavailable · Retry", () => {
+                failed(false);
+                media.refetch();
+              })
+            : !src
+              ? h("span", { className: "dim" }, `Loading ${media.percent}%`)
+              : kind === "image"
+                ? h("img", {
+                    src,
+                    key: src,
+                    alt: item.title,
+                    draggable: false,
+                    onClick: () => zoom(!actual),
+                    onError: () => failed(true),
+                  })
+                : h(kind, { src, key: src, controls: true, autoPlay: true, onError: () => failed(true) }),
+        ),
+        back && button("‹", back, { className: "step back", "aria-label": "Previous preview" }),
+        next && button("›", next, { className: "step next", "aria-label": "Next preview" }),
+      ),
+    ),
+  );
 }
 function nameFor(item) {
   return item.agent.replace(/^sa-(\d+)-[a-f0-9]+$/, (_, n) => "Agent " + (Number(n) + 1));
@@ -325,12 +539,14 @@ function Card({
   selected,
   pick,
   add,
+  open,
   seen,
   mode,
   through,
 }) {
   const [chosen, choose] = useState(null),
     [mark, setMark] = useState(null),
+    [marking, aim] = useState(false),
     [compare, setCompare] = useState(false);
   const [limit, extend] = useState(24);
   const history = useQuery({
@@ -429,7 +645,15 @@ function Card({
       scope,
       item,
       pin,
-      setPin: (p) => setMark({ ...p, id: item.id }),
+      marking,
+      open: (x) => {
+        player.current?.pause();
+        open(x);
+      },
+      setPin: (p) => {
+        setMark({ ...p, id: item.id });
+        aim(false);
+      },
       player,
       position,
       compare: compare ? previous : null,
@@ -450,6 +674,12 @@ function Card({
         title: "Insert into your draft. Nothing is sent.",
         disabled: compare,
       }),
+      mode !== "Board" &&
+        !compare &&
+        item.mime.startsWith("image/") &&
+        button(marking ? "Cancel" : "Mark a spot", () => aim(!marking), {
+          "aria-pressed": marking,
+        }),
       savedNow &&
         mode !== "Board" &&
         (requests[item.id]
@@ -458,9 +688,16 @@ function Card({
       mode !== "Board" &&
         previous &&
         item.mime.startsWith("image/") &&
-        button(compare ? "Done" : "Compare", () => setCompare(!compare), {
-          "aria-pressed": compare,
-        }),
+        button(
+          compare ? "Done" : "Compare",
+          () => {
+            aim(false);
+            setCompare(!compare);
+          },
+          {
+            "aria-pressed": compare,
+          },
+        ),
       mode !== "Board" &&
         versions.length > 1 &&
         h(
@@ -566,12 +803,12 @@ function ImportWork({ ctx, scope, done, cancel }) {
       stopped.current = true;
     };
   }, []);
-  const valid = () => !stopped.current && current(scope) && scope.connection === "local";
+  const valid = () => !stopped.current && current(scope);
   async function match() {
     if (!valid() || !scope.runtime) return;
     check(true);
     try {
-      const history = await host.request("session.history", { session_id: scope.runtime });
+      const history = await call(scope, "session.history", { session_id: scope.runtime });
       if (!valid()) return;
       const names = historyNames(history.messages || []);
       setMatched(names);
@@ -595,7 +832,7 @@ function ImportWork({ ctx, scope, done, cancel }) {
       .filter(
         (f) =>
           f.size > 0 &&
-          f.size <= 16777216 &&
+          f.size <= LARGEST &&
           /\.(png|jpe?g|webp|mp4|webm|mp3|wav|ogg)$/i.test(f.name),
       )
       .slice(0, 40);
@@ -609,7 +846,7 @@ function ImportWork({ ctx, scope, done, cancel }) {
     note(
       good.length === every.length
         ? ""
-        : `${every.length - good.length} skipped. Choose up to 40 supported files, 16 MiB each.`,
+        : `${every.length - good.length} skipped. Choose up to 40 supported files, 200 MB each.`,
     );
   }
   async function submit() {
@@ -671,7 +908,7 @@ function ImportWork({ ctx, scope, done, cancel }) {
     h(
       "p",
       { className: "subtle" },
-      "Choose existing images, clips or audio. Only confirmed files are copied to this chat’s local archive, including embedded metadata. No generation.",
+      "Choose existing images, clips or audio. Only confirmed files are copied to this chat’s archive on its own machine, including embedded metadata. No generation.",
     ),
     h("input", {
       type: "file",
@@ -727,7 +964,6 @@ function ImportWork({ ctx, scope, done, cancel }) {
 async function readHead(ctx, scope, signal) {
   const valid = () => !signal?.aborted && current(scope);
   if (!valid()) throw Error("Chat changed");
-  if (scope.connection !== "local") return request(ctx, scope, "head", {}, signal);
   try {
     const result = await ctx.rest("/sync", { method: "POST", body: { session: scope.sid } });
     if (!valid()) throw Error("Chat changed");
@@ -753,7 +989,9 @@ function freshest(through, head, reading) {
 
 function Feed({ ctx, scope }) {
   const [importing, showImport] = useState(false),
-    [follow, ask] = useState(null);
+    [follow, ask] = useState(null),
+    [viewing, view] = useState(null),
+    [edge, hop] = useState(null);
   const busy = useValue(state.busy);
   const [requests, record] = useState(() => ctx.storage.get(scope.key + ":requests", {}));
   const key = scope.key;
@@ -771,14 +1009,15 @@ function Feed({ ctx, scope }) {
   const live = useQuery({
     queryKey: [ID, readKey(scope), "head"],
     queryFn: ({ signal }) => readHead(ctx, scope, signal),
-    refetchInterval: (q) => (q.state.data?.more ? 150 : 5000),
+    // A machine without the plugin is asked rarely, not every few seconds.
+    refetchInterval: (q) => (q.state.status === "error" ? 30000 : q.state.data?.more ? 150 : 5000),
     staleTime: 0,
     retry: false,
   });
   const head = live.data?.head;
   const refs = Object.values(selected);
   const reading = () =>
-    filter !== "All" || page > 0 || refs.length > 0 || (rail.current?.scrollTop || 0) > 48;
+    !!viewing || filter !== "All" || page > 0 || refs.length > 0 || (rail.current?.scrollTop || 0) > 48;
   useEffect(() => {
     if (head !== undefined) freeze((v) => freshest(v, head, reading()));
   }, [head]);
@@ -823,6 +1062,13 @@ function Feed({ ctx, scope }) {
     retry: false,
     staleTime: Infinity,
   });
+  // Fullscreen can walk on to the next page. Its first card opens once that page loads.
+  useEffect(() => {
+    if (!edge || !data?.items?.length) return;
+    const { all } = around(data.items, {});
+    view(edge === "first" ? all[0] : all[all.length - 1]);
+    hop(null);
+  }, [edge, data]);
   function jump(index = 0) {
     go(index);
     if (rail.current) rail.current.scrollTop = 0;
@@ -893,7 +1139,7 @@ function Feed({ ctx, scope }) {
       stamp("Checking delivery");
       ask(null);
       const result = await improve(item, scope.runtime, (method, params) =>
-        host.request(method, params),
+        call(scope, method, params),
       );
       stamp(result === "queued" ? "Pass requested" : result === "unknown" ? "Check chat" : null);
       setMessage(
@@ -930,6 +1176,7 @@ function Feed({ ctx, scope }) {
   const total = data?.total || 0;
   const titles = (data?.items || []).slice(0, 3).map(titleFor);
   const count = summary.data?.total || 0;
+  const spot = around(data?.items || [], viewing || {});
   return h(
     "div",
     { className: "dailies" },
@@ -960,18 +1207,21 @@ function Feed({ ctx, scope }) {
           },
           { className: "push", "aria-pressed": book },
         ),
-        scope.connection === "local" &&
-          button(
-            "Import",
-            () => {
-              ask(null);
-              showImport(true);
-            },
-            { title: "Bring in earlier work" },
-          ),
+        button(
+          "Import",
+          () => {
+            ask(null);
+            showImport(true);
+          },
+          { title: "Bring in earlier work" },
+        ),
       ),
       live.data?.full
-        ? h("div", { className: "sub" }, "Preview storage is full. Existing work is still available.")
+        ? h(
+            "div",
+            { className: "sub warn" },
+            "Preview storage is full on this chat’s machine. New work is not being saved.",
+          )
         : live.data?.unavailable
           ? h("div", { className: "sub" }, "Automatic discovery unavailable. You can still import files.")
           : live.data?.more && !!head && h("div", { className: "sub" }, "Collecting recent previews…"),
@@ -1058,16 +1308,14 @@ function Feed({ ctx, scope }) {
           "div",
           { className: "empty" },
           live.isError || result.isError
-            ? "Check that the agent plugin is enabled for this profile."
+            ? "Dailies did not answer on this chat’s machine. Check that it is installed and enabled for this agent there."
             : live.isPending || result.isPending || (live.data?.more && !head)
               ? "Checking for previews…"
               : book
                 ? "Save a version to find it here."
                 : catching
                   ? "You’re caught up."
-                  : scope.connection === "local"
-                    ? "No previews yet. Supported renders, images, clips and audio appear here automatically. Use Import for other files."
-                    : "No shared previews yet. Automatic discovery needs a local chat.",
+                  : "No previews yet. Images, clips and audio the agent sends you appear here automatically. Use Import for other files.",
         ),
       (data?.items || []).map((first) =>
         h(first.related ? Batch : Card, {
@@ -1082,6 +1330,7 @@ function Feed({ ctx, scope }) {
           selected,
           pick,
           add,
+          open: view,
           seen,
           mode,
           through,
@@ -1096,6 +1345,32 @@ function Feed({ ctx, scope }) {
           (page + 1) * 24 < total && button("Next", () => jump(page + 1)),
         ),
     ),
+    viewing &&
+      h(Viewer, {
+        ctx,
+        scope,
+        item: viewing,
+        place: total > 1 && spot.index >= 0 ? `${page * 24 + spot.index + 1} of ${Math.max(total, spot.all.length)}` : "",
+        back: spot.before
+          ? () => view(spot.before)
+          : page > 0 &&
+            (() => {
+              jump(page - 1);
+              hop("last");
+            }),
+        next: spot.after
+          ? () => view(spot.after)
+          : (page + 1) * 24 < total &&
+            (() => {
+              jump(page + 1);
+              hop("first");
+            }),
+        add: () => {
+          view(null);
+          add([reference(viewing, "")]);
+        },
+        close: () => view(null),
+      }),
     follow &&
       h(
         "div",
@@ -1157,28 +1432,21 @@ function Pane({ ctx }) {
     connection = useValue(state.connectionId);
   const profile = useValue(gatewayProfile),
     gateway = useValue(state.gateway);
-  const key = JSON.stringify([connection, profile, sid]);
-  if (
-    !sid ||
-    !owner ||
-    !connection ||
-    owner.connectionId !== connection ||
-    owner.profile !== profile ||
-    gateway !== "open"
-  ) {
+  if (!sid || !reachable(owner, connection, profile, gateway)) {
     return h(
       "p",
       { style: { padding: 18 } },
       !sid
         ? "Open a chat to see its previews."
-        : "Connect to the chat’s own profile to review its previews.",
+        : state.gatewayProfile
+          ? "Open this chat from the sidebar to see its previews."
+          : "Connect to the chat’s own profile to review its previews.",
     );
   }
-  return h(Feed, {
-    key: key + ":" + runtime,
-    ctx,
-    scope: { sid, runtime, connection, profile, key },
-  });
+  // The chat's owner, not the connected gateway. Bookmarks keep the same key as before.
+  const scope = { sid, runtime, connection: owner.connectionId, profile: owner.profile };
+  scope.key = JSON.stringify([scope.connection, scope.profile, sid]);
+  return h(Feed, { key: scope.key + ":" + runtime, ctx, scope });
 }
 export default {
   id: ID,

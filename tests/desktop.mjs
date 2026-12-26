@@ -136,7 +136,8 @@ test("scrolling back reuses viewed previews within a bounded, runtime-isolated c
   assert.equal(mod.reads.length, 1, "scrolling back must not re-read the same bytes");
   await mod.viewed(null, { ...scope, runtime: "two" }, item, signal);
   assert.equal(mod.reads.length, 2, "a replaced runtime must not reuse another read");
-  const many = Math.ceil(mod.SHELF / 300000) + 4;
+  assert.ok(first instanceof Blob && first.type === "image/jpeg", "no giant data URLs");
+  const many = Math.ceil(mod.SHELF / 225000) + 4;
   for (let i = 0; i < many; i++)
     await mod.viewed(null, scope, { id: "big" + i, mime: "image/jpeg" }, signal);
   await mod.viewed(null, scope, { id: "big0", mime: "image/jpeg" }, signal);
